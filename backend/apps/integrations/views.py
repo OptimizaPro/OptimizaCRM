@@ -476,8 +476,11 @@ class MessageViewSet(viewsets.ModelViewSet):
         channel   = self.request.query_params.get("channel")
         is_read   = self.request.query_params.get("is_read")
         direction = self.request.query_params.get("direction")
+        exclude_channel = self.request.query_params.get("exclude_channel")
         if channel:
             qs = qs.filter(integration__channel_type=channel)
+        if exclude_channel:
+            qs = qs.exclude(integration__channel_type=exclude_channel)
         if is_read is not None:
             qs = qs.filter(is_read=is_read.lower() == "true")
         if direction:
@@ -491,11 +494,37 @@ class MessageViewSet(viewsets.ModelViewSet):
         message.save(update_fields=["is_read"])
         return Response(MessageSerializer(message).data)
 
+    @action(detail=False, methods=["get"], url_path="whatsapp")
+    def whatsapp(self, request):
+        """Latest WhatsApp messages (unpaginated) so the inbox can build full chat threads."""
+        org = get_current_organization()
+        if not org:
+            return Response([])
+        try:
+            limit = min(int(request.query_params.get("limit", 1000)), 2000)
+        except ValueError:
+            limit = 1000
+        qs = (
+            Message.objects.filter(organization=org, integration__channel_type="whatsapp")
+            .select_related("integration")
+            .order_by("-received_at")[:limit]
+        )
+        return Response(MessageSerializer(qs, many=True).data)
+
     @action(detail=False, methods=["post"], url_path="mark-all-read")
     def mark_all_read(self, request):
         org = get_current_organization()
         Message.objects.filter(organization=org, is_read=False).update(is_read=True)
         return Response({"status": "ok"})
+
+    @action(detail=False, methods=["post"], url_path="bulk-read")
+    def bulk_read(self, request):
+        ids = request.data.get("ids", [])
+        if not ids:
+            return Response({"updated": 0})
+        org = get_current_organization()
+        updated = Message.objects.filter(organization=org, id__in=ids, is_read=False).update(is_read=True)
+        return Response({"updated": updated})
 
     @action(detail=False, methods=["post"], url_path="bulk-delete")
     def bulk_delete(self, request):

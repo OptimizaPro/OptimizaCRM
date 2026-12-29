@@ -1042,6 +1042,12 @@ export const inboxApi = {
   markAllRead: (token: string, orgId: string) =>
     api.post('/messages/mark-all-read/', {}, { token, orgId }),
 
+  bulkMarkRead: (token: string, orgId: string, ids: string[]) =>
+    api.post<{ updated: number }>('/messages/bulk-read/', { ids }, { token, orgId }),
+
+  getWhatsAppMessages: (token: string, orgId: string) =>
+    api.get<Message[]>('/messages/whatsapp/', { token, orgId }),
+
   fetchEmails: (token: string, orgId: string, integrationId: string, limit = 50) =>
     api.post<{ status: string; new_messages: number }>(
       `/integrations/${integrationId}/fetch/`,

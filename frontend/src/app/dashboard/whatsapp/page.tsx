@@ -12,148 +12,12 @@ import {
   MessageCircle, Circle, Sparkles, Loader2, WifiOff,
   ExternalLink, UserPlus, Copy, CheckCircle2, ChevronRight,
 } from "lucide-react";
-import { writingAssistantApi, inboxApi, integrationsApi, crmApi, type WritingAction, type Message } from "@/lib/api";
+import { writingAssistantApi, inboxApi, integrationsApi, crmApi, type WritingAction } from "@/lib/api";
 import { useAuthStore } from "@/store/auth";
 import { FeatureGate } from "@/components/dashboard/feature-gate";
 import Link from "next/link";
 
-// ─── Types ─────────────────────────────────────────────────────────────────────
-
-interface WaMessage {
-  id: string;
-  body: string;
-  direction: "inbound" | "outbound";
-  timestamp: string;
-  status?: "sent" | "delivered" | "read";
-  raw_id: string; // backend message id for reply
-}
-
-interface WaConversation {
-  id: string;             // wa_id (phone without +)
-  contact_name: string;
-  phone: string;
-  avatar_initials: string;
-  avatar_color: string;
-  last_message: string;
-  last_time: string;
-  unread: number;
-  messages: WaMessage[];
-  last_inbound_id: string | null; // id of last inbound message for reply
-}
-
-// ─── Helpers ───────────────────────────────────────────────────────────────────
-
-const AVATAR_COLORS = [
-  "bg-emerald-500", "bg-violet-500", "bg-blue-500",
-  "bg-rose-500", "bg-amber-500", "bg-teal-500", "bg-indigo-500",
-];
-
-function colorFor(id: string) {
-  let h = 0;
-  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) & 0xffff;
-  return AVATAR_COLORS[h % AVATAR_COLORS.length];
-}
-
-function initialsFor(name: string) {
-  const parts = name.trim().split(/\s+/);
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-}
-
-function formatTime(iso: string) {
-  const d = new Date(iso);
-  const now = new Date();
-  const diff = now.getTime() - d.getTime();
-  const days = Math.floor(diff / 86400000);
-  if (days === 0) return d.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
-  if (days === 1) return "Ayer";
-  if (days < 7) return d.toLocaleDateString("es-ES", { weekday: "short" });
-  return d.toLocaleDateString("es-ES", { day: "2-digit", month: "2-digit" });
-}
-
-function buildConversations(messages: Message[]): WaConversation[] {
-  // group by contact wa_id
-  const map = new Map<string, { msgs: Message[]; name: string; phone: string }>();
-
-  for (const msg of messages) {
-    // For inbound: contact is sender (wa_id in metadata)
-    // For outbound: contact is recipient (to_address)
-    const rawId =
-      msg.direction === "inbound"
-        ? (msg.metadata?.wa_id ?? msg.from_address)
-        : msg.to_address;
-
-    if (!rawId) continue;
-
-    // Normalize: strip leading '+' so we always store digits-only as the key
-    // then reconstruct phone as "+" + waId to avoid "++..." when from_address already has "+"
-    const waId = rawId.replace(/^\+/, "");
-
-    const name =
-      msg.direction === "inbound"
-        ? (msg.metadata?.sender_name ?? msg.from_address ?? waId)
-        : (msg.to_address ?? waId);
-
-    if (!map.has(waId)) {
-      map.set(waId, { msgs: [], name, phone: "+" + waId });
-    }
-    map.get(waId)!.msgs.push(msg);
-
-    // prefer inbound sender_name as the display name
-    if (msg.direction === "inbound" && msg.metadata?.sender_name) {
-      map.get(waId)!.name = msg.metadata.sender_name;
-    }
-  }
-
-  const convs: WaConversation[] = [];
-
-  map.forEach(({ msgs, name, phone }, waId) => {
-    // sort msgs by received_at asc
-    const sorted = [...msgs].sort(
-      (a, b) => new Date(a.received_at).getTime() - new Date(b.received_at).getTime()
-    );
-    const last = sorted[sorted.length - 1];
-    const unread = sorted.filter((m) => m.direction === "inbound" && !m.is_read).length;
-    const lastInbound = [...sorted].reverse().find((m) => m.direction === "inbound");
-
-    const waMsgs: WaMessage[] = sorted.map((m) => ({
-      id: m.id,
-      raw_id: m.id,
-      body: m.body_text,
-      direction: m.direction,
-      timestamp: formatTime(m.received_at),
-      status: m.direction === "outbound" ? "sent" : undefined,
-    }));
-
-    convs.push({
-      id: waId,
-      contact_name: name,
-      phone,
-      avatar_initials: initialsFor(name),
-      avatar_color: colorFor(waId),
-      last_message: last.body_text,
-      last_time: formatTime(last.received_at),
-      unread,
-      messages: waMsgs,
-      last_inbound_id: lastInbound?.id ?? null,
-    });
-  });
-
-  // sort by last message time desc
-  convs.sort((a, b) => {
-    const lastA = messages.filter((m) => {
-      const id = m.direction === "inbound" ? (m.metadata?.wa_id ?? m.from_address) : m.to_address;
-      return id === a.id;
-    }).at(-1)?.received_at ?? "";
-    const lastB = messages.filter((m) => {
-      const id = m.direction === "inbound" ? (m.metadata?.wa_id ?? m.from_address) : m.to_address;
-      return id === b.id;
-    }).at(-1)?.received_at ?? "";
-    return lastB.localeCompare(lastA);
-  });
-
-  return convs;
-}
+import { buildConversations, type WaConversation } from "@/lib/whatsapp-conversations";
 
 // ─── Small components ─────────────────────────────────────────────────────────
 
@@ -402,10 +266,9 @@ export default function WhatsAppPage() {
   // ── WhatsApp messages ────────────────────────────────────────────────────────
   const { data: messagesData, isLoading: msgsLoading } = useQuery({
     queryKey: ["whatsapp-messages"],
-    queryFn: () => inboxApi.getMessages(tokens!.access, String(organization!.id), "channel=whatsapp&page_size=500"),
+    queryFn: () => inboxApi.getWhatsAppMessages(tokens!.access, String(organization!.id)),
     enabled: authReady,
     refetchInterval: 10000, // poll every 10 s
-    select: (data) => data.results ?? [],
   });
 
   const conversations = useMemo(
@@ -429,21 +292,10 @@ export default function WhatsAppPage() {
 
   // ── Mark read when conversation opened ───────────────────────────────────────
   useEffect(() => {
-    if (!selected || !authReady) return;
-    const unreadIds = (messagesData ?? [])
-      .filter(
-        (m) =>
-          m.direction === "inbound" &&
-          !m.is_read &&
-          (m.metadata?.wa_id ?? m.from_address) === selected.id
-      )
-      .map((m) => m.id);
-    unreadIds.forEach((id) => {
-      inboxApi.markRead(tokens!.access, String(organization!.id), id).catch(() => {});
-    });
-    if (unreadIds.length > 0) {
-      queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] });
-    }
+    if (!selected || !authReady || selected.unread_ids.length === 0) return;
+    inboxApi.bulkMarkRead(tokens!.access, String(organization!.id), selected.unread_ids)
+      .then(() => queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] }))
+      .catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
 
@@ -478,12 +330,11 @@ export default function WhatsAppPage() {
 
   const handleMarkAllRead = () => {
     if (!selected || !authReady) return;
-    const unreadIds = (messagesData ?? [])
-      .filter((m) => m.direction === "inbound" && !m.is_read &&
-        (m.metadata?.wa_id ?? m.from_address) === selected.id)
-      .map((m) => m.id);
-    unreadIds.forEach((id) => inboxApi.markRead(tokens!.access, String(organization!.id), id).catch(() => {}));
-    if (unreadIds.length > 0) queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] });
+    if (selected.unread_ids.length > 0) {
+      inboxApi.bulkMarkRead(tokens!.access, String(organization!.id), selected.unread_ids)
+        .then(() => queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] }))
+        .catch(() => {});
+    }
     setShowMenu(false);
   };
 
