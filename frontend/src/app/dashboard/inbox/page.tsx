@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { DashboardHeader } from "@/components/layout/dashboard-sidebar";
 import { Button } from "@/components/ui/button";
@@ -9,15 +9,14 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useAuthStore } from "@/store/auth";
 import { inboxApi, integrationsApi, writingAssistantApi, type Message, type Integration, type WritingAction } from "@/lib/api";
 import { formatDate } from "@/lib/utils";
+import { buildConversations, type WaConversation } from "@/lib/whatsapp-conversations";
+import { WaAvatar, WhatsAppChat, whatsappMessagesKey } from "@/components/dashboard/whatsapp-chat";
+import { FeatureGate } from "@/components/dashboard/feature-gate";
 import {
-  buildConversations, dayLabel, isReplyWindowOpen, type WaConversation,
-} from "@/lib/whatsapp-conversations";
-import {
-  RefreshCw, Mail, CheckCheck, Check, Inbox, AlertCircle,
-  Reply, Send, X, Trash2, Sparkles, Loader2, MessageCircle, Phone, ExternalLink,
+  RefreshCw, Mail, CheckCheck, Inbox, AlertCircle,
+  Reply, Send, X, Trash2, Sparkles, Loader2, MessageCircle, CheckCircle2,
 } from "lucide-react";
 import Link from "next/link";
-import { WhatsAppMessageBody } from "@/components/dashboard/whatsapp-message-body";
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -69,244 +68,6 @@ function MessageSkeleton() {
   );
 }
 
-function Avatar({ initials, color, size = "md" }: { initials: string; color: string; size?: "sm" | "md" }) {
-  const sizes = { sm: "h-8 w-8 text-xs", md: "h-10 w-10 text-sm" };
-  return (
-    <div className={`${sizes[size]} ${color} flex flex-shrink-0 items-center justify-center rounded-full font-semibold text-white`}>
-      {initials}
-    </div>
-  );
-}
-
-// ─── WhatsApp chat panel ──────────────────────────────────────────────────────
-
-function WhatsAppChat({
-  conv,
-  token,
-  orgId,
-  onDeleted,
-}: {
-  conv: WaConversation;
-  token: string;
-  orgId: string;
-  onDeleted: () => void;
-}) {
-  const queryClient = useQueryClient();
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const [input, setInput] = useState("");
-  const [aiLoading, setAiLoading] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-
-  const canReply = !!conv.last_inbound_id;
-  const windowOpen = isReplyWindowOpen(conv);
-
-  // Keep the view pinned to the latest message
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [conv.id, conv.messages.length]);
-
-  const sendMutation = useMutation({
-    mutationFn: (body: string) => inboxApi.replyMessage(token, orgId, conv.last_inbound_id!, body),
-    onSuccess: (sent) => {
-      setInput("");
-      queryClient.setQueryData<Message[]>(["whatsapp-messages", orgId], (old) =>
-        old ? [sent, ...old.filter((m) => m.id !== sent.id)] : old
-      );
-      queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] });
-    },
-  });
-
-  const deleteMutation = useMutation({
-    mutationFn: () => inboxApi.bulkDeleteMessages(token, orgId, conv.message_ids),
-    onSuccess: () => {
-      onDeleted();
-      queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] });
-    },
-  });
-
-  const handleSend = () => {
-    const body = input.trim();
-    if (!body || !canReply || sendMutation.isPending) return;
-    sendMutation.mutate(body);
-  };
-
-  const handleAiAssist = async (action: WritingAction) => {
-    const lastInbound = [...conv.messages].reverse().find((m) => m.direction === "inbound");
-    const text = action === "improve" ? input : (lastInbound?.body ?? "");
-    if (!text.trim()) return;
-    setAiLoading(true);
-    setAiError(null);
-    try {
-      const { result } = await writingAssistantApi.assist(token, orgId, action, text, "whatsapp");
-      setInput(result);
-    } catch (e) {
-      setAiError(e instanceof Error ? e.message : "Error del asistente IA");
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
-  return (
-    <div className="flex flex-1 flex-col overflow-hidden">
-      {/* Header */}
-      <div className="flex items-center gap-3 border-b border-slate-800 bg-slate-950 px-4 py-3">
-        <Avatar initials={conv.avatar_initials} color={conv.avatar_color} />
-        <div className="min-w-0 flex-1">
-          <p className="truncate font-semibold text-slate-100">{conv.contact_name}</p>
-          <div className="flex items-center gap-1.5 text-xs text-slate-500">
-            <Phone className="h-3 w-3" />
-            <span>{conv.phone}</span>
-            <span className="text-slate-700">·</span>
-            <MessageCircle className="h-3 w-3 text-green-500" />
-            <span className="text-green-500">WhatsApp</span>
-          </div>
-        </div>
-        <Link
-          href="/dashboard/whatsapp"
-          title="Abrir en WhatsApp (crear lead, más opciones)"
-          className="hidden rounded-full p-2 text-slate-400 hover:bg-slate-800 hover:text-slate-200 sm:block"
-        >
-          <ExternalLink className="h-4 w-4" />
-        </Link>
-        {!confirmDelete ? (
-          <button
-            onClick={() => setConfirmDelete(true)}
-            title="Eliminar conversación"
-            className="rounded-full p-2 text-slate-400 hover:bg-slate-800 hover:text-red-500"
-          >
-            <Trash2 className="h-4 w-4" />
-          </button>
-        ) : (
-          <div className="flex items-center gap-1.5 rounded-lg border border-red-900 bg-red-950/30 px-2 py-1">
-            <span className="text-xs text-red-400">¿Eliminar chat?</span>
-            <button
-              onClick={() => deleteMutation.mutate()}
-              disabled={deleteMutation.isPending}
-              className="rounded px-1.5 py-0.5 text-xs font-medium text-red-400 hover:bg-red-900/40"
-            >
-              {deleteMutation.isPending ? "..." : "Sí"}
-            </button>
-            <button
-              onClick={() => setConfirmDelete(false)}
-              className="rounded px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-800"
-            >
-              No
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Thread */}
-      <div ref={scrollRef} className="flex-1 space-y-1.5 overflow-y-auto px-3 py-4 sm:px-6">
-        {conv.messages.map((msg, i) => {
-          const prev = conv.messages[i - 1];
-          const newDay = !prev || dayLabel(prev.received_at) !== dayLabel(msg.received_at);
-          const outbound = msg.direction === "outbound";
-          const grouped = !newDay && prev?.direction === msg.direction;
-          return (
-            <Fragment key={msg.id}>
-              {newDay && (
-                <div className="flex justify-center py-2">
-                  <span className="rounded-full bg-slate-800 px-3 py-0.5 text-xs capitalize text-slate-400">
-                    {dayLabel(msg.received_at)}
-                  </span>
-                </div>
-              )}
-              <div className={`flex ${outbound ? "justify-end" : "justify-start"} ${grouped ? "" : "pt-1"}`}>
-                <div
-                  className={`max-w-[80%] rounded-2xl px-3 py-2 shadow-sm sm:max-w-[65%] ${
-                    outbound
-                      ? `bg-green-600 text-white ${grouped ? "" : "rounded-tr-sm"}`
-                      : `bg-slate-800 text-slate-100 ${grouped ? "" : "rounded-tl-sm"}`
-                  }`}
-                >
-                  <WhatsAppMessageBody msg={msg} />
-                  <div className={`mt-0.5 flex items-center justify-end gap-1 ${outbound ? "text-white/70" : "text-slate-400"}`}>
-                    <span className="text-[10px]">{msg.timestamp}</span>
-                    {outbound && <Check className="h-3 w-3" />}
-                  </div>
-                </div>
-              </div>
-            </Fragment>
-          );
-        })}
-      </div>
-
-      {/* Composer */}
-      <div className="border-t border-slate-800 bg-slate-950">
-        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900/60 px-4 py-2">
-          <span className="flex items-center gap-1 text-xs font-medium text-slate-400">
-            <Sparkles className="h-3.5 w-3.5 text-orange-500" />
-            IA:
-          </span>
-          {([
-            { action: "professional" as WritingAction, label: "Respuesta" },
-            { action: "improve" as WritingAction, label: "Mejorar" },
-            { action: "informal" as WritingAction, label: "Informal" },
-            { action: "summarize" as WritingAction, label: "Resumir" },
-          ] as const).map(({ action, label }) => (
-            <button
-              key={action}
-              onClick={() => handleAiAssist(action)}
-              disabled={aiLoading || !canReply || (action === "improve" && !input.trim())}
-              className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-400 transition-colors hover:border-orange-500 hover:text-orange-400 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {label}
-            </button>
-          ))}
-          {aiLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />}
-          {aiError && <span className="text-xs text-red-500">{aiError}</span>}
-        </div>
-
-        {canReply && !windowOpen && (
-          <p className="border-b border-amber-900/50 bg-amber-950/20 px-4 py-1.5 text-xs text-amber-400">
-            Han pasado más de 24 h desde el último mensaje del contacto. WhatsApp puede rechazar mensajes libres; usa una plantilla aprobada.
-          </p>
-        )}
-        {sendMutation.isError && (
-          <p className="px-4 pt-2 text-xs text-red-500">
-            {sendMutation.error instanceof Error ? sendMutation.error.message : "Error al enviar"}
-          </p>
-        )}
-
-        <div className="flex items-end gap-2 px-4 py-3">
-          <textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleSend();
-              }
-            }}
-            placeholder={
-              canReply
-                ? "Escribe un mensaje..."
-                : "Solo puedes responder a conversaciones iniciadas por el contacto"
-            }
-            disabled={!canReply || sendMutation.isPending}
-            rows={1}
-            className="max-h-32 min-h-[42px] flex-1 resize-none rounded-2xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm text-slate-200 placeholder-slate-500 focus:border-green-500 focus:outline-none focus:ring-1 focus:ring-green-500/30 disabled:opacity-50"
-          />
-          <button
-            onClick={handleSend}
-            disabled={!input.trim() || !canReply || sendMutation.isPending}
-            className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-green-600 text-white transition-colors hover:bg-green-500 disabled:opacity-40"
-            aria-label="Enviar"
-          >
-            {sendMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-          </button>
-        </div>
-        <p className="hidden pb-2 text-center text-[10px] text-slate-500 sm:block">
-          Enter para enviar · Shift+Enter para nueva línea
-        </p>
-      </div>
-    </div>
-  );
-}
-
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function InboxPage() {
@@ -323,6 +84,7 @@ export default function InboxPage() {
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [leadCreatedId, setLeadCreatedId] = useState<string | null>(null);
 
   const token = tokens?.access ?? "";
   const orgId = organization?.id ?? "";
@@ -354,7 +116,7 @@ export default function InboxPage() {
 
   // ── WhatsApp messages: grouped into chat conversations ─────────────────────
   const { data: waData, isLoading: waLoading } = useQuery({
-    queryKey: ["whatsapp-messages", orgId],
+    queryKey: whatsappMessagesKey(orgId),
     queryFn: () => inboxApi.getWhatsAppMessages(token, orgId),
     enabled: !!token && !!orgId,
     refetchInterval: 10000,
@@ -382,20 +144,13 @@ export default function InboxPage() {
     emails.filter((m) => !m.is_read && m.direction === "inbound").length +
     conversations.reduce((n, c) => n + c.unread, 0);
 
+  // Read state is shared with /dashboard/email, /dashboard/whatsapp and the sidebar badges
   const invalidateAll = () => {
     queryClient.invalidateQueries({ queryKey: ["messages", orgId] });
+    queryClient.invalidateQueries({ queryKey: ["email-messages", orgId] });
     queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] });
+    queryClient.invalidateQueries({ queryKey: ["unread-counts"] });
   };
-
-  // Mark WhatsApp messages read while the chat is open (including ones arriving via polling)
-  const unreadKey = selectedConv?.unread_ids.join(",") ?? "";
-  useEffect(() => {
-    if (!selectedConv || selectedConv.unread_ids.length === 0) return;
-    inboxApi.bulkMarkRead(token, orgId, selectedConv.unread_ids)
-      .then(() => queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] }))
-      .catch(() => {});
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedConv?.id, unreadKey]);
 
   // ── Checkbox selection ─────────────────────────────────────────────────────
   const allChecked = items.length > 0 && items.every((it) => checkedKeys.has(it.key));
@@ -427,7 +182,7 @@ export default function InboxPage() {
   // ── Mutations ──────────────────────────────────────────────────────────────
   const markReadMutation = useMutation({
     mutationFn: (id: string) => inboxApi.markRead(token, orgId, id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["messages", orgId] }),
+    onSuccess: invalidateAll,
   });
 
   const markAllReadMutation = useMutation({
@@ -451,7 +206,7 @@ export default function InboxPage() {
       setShowReply(false);
       setReplySuccess(true);
       setTimeout(() => setReplySuccess(false), 3000);
-      queryClient.invalidateQueries({ queryKey: ["messages", orgId] });
+      invalidateAll();
     },
   });
 
@@ -460,7 +215,7 @@ export default function InboxPage() {
     onSuccess: () => {
       setSelection(null);
       setConfirmDelete(false);
-      queryClient.invalidateQueries({ queryKey: ["messages", orgId] });
+      invalidateAll();
     },
   });
 
@@ -506,8 +261,14 @@ export default function InboxPage() {
   const isLoading = emailLoading || waLoading;
 
   return (
+    <FeatureGate
+      minPlan="pro"
+      featureName="Bandeja omnicanal"
+      featureDescription="Todas tus conversaciones de email y WhatsApp en un solo lugar, para responder a tus clientes sin cambiar de pantalla."
+      highlights={["Email y WhatsApp en una sola bandeja", "Chat de WhatsApp con fotos, audios y documentos", "Crear leads desde cualquier conversación", "Asistente de escritura con IA"]}
+    >
     <div className="flex h-screen flex-col overflow-hidden">
-      <DashboardHeader title={filter === "sent" ? "Enviados" : "Bandeja de Entrada"} />
+      <DashboardHeader title={filter === "sent" ? "Bandeja omnicanal · Enviados" : "Bandeja omnicanal"} />
 
       <div className="flex flex-1 flex-col overflow-hidden">
         {/* Top action bar */}
@@ -671,7 +432,7 @@ export default function InboxPage() {
                         <li key={it.key} className={rowCls}>
                           {checkbox}
                           <button onClick={() => handleSelectConv(c)} className="flex min-w-0 flex-1 items-start gap-2.5 text-left">
-                            <Avatar initials={c.avatar_initials} color={c.avatar_color} size="sm" />
+                            <WaAvatar initials={c.avatar_initials} color={c.avatar_color} size="sm" />
                             <div className="min-w-0 flex-1">
                               <div className="mb-0.5 flex items-center gap-2">
                                 <span className={`flex-1 truncate text-sm ${unread ? "font-semibold text-slate-100" : "font-medium text-slate-300"}`}>
@@ -745,9 +506,8 @@ export default function InboxPage() {
               <WhatsAppChat
                 key={selectedConv.id}
                 conv={selectedConv}
-                token={token}
-                orgId={orgId}
                 onDeleted={() => { setSelection(null); setMobileDetailOpen(false); }}
+                onLeadCreated={setLeadCreatedId}
               />
             ) : !selectedMessage ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
@@ -940,6 +700,20 @@ export default function InboxPage() {
           </div>
         </div>
       )}
+
+      {leadCreatedId && (
+        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-3 rounded-xl border border-green-700/50 bg-slate-900 px-4 py-3 shadow-xl">
+          <CheckCircle2 className="h-5 w-5 flex-shrink-0 text-green-400" />
+          <p className="text-sm font-semibold text-slate-100">Lead creado con éxito</p>
+          <Link href="/dashboard/leads" className="ml-2 rounded-lg bg-green-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-500">
+            Ver Lead
+          </Link>
+          <button onClick={() => setLeadCreatedId(null)} className="ml-1 text-slate-500 hover:text-slate-300" aria-label="Cerrar">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
     </div>
+    </FeatureGate>
   );
 }

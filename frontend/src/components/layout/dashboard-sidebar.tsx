@@ -8,13 +8,14 @@ import {
   Calendar, BarChart3, Brain, Settings, LogOut, Menu,
   Plug, Inbox, MessageCircle, ChevronDown, MessagesSquare,
   TrendingUp, ListTodo, LineChart, ShieldCheck, FileText,
-  PanelLeftClose, PanelLeftOpen, Zap, ChevronUp, GraduationCap, Mail, Mic, LayoutGrid, FormInput, UsersRound, BookOpen, Bot, Lock, CalendarClock, Gift,
+  PanelLeftClose, PanelLeftOpen, Zap, ChevronUp, GraduationCap, Mail, Mic, LayoutGrid, FormInput, UsersRound, BookOpen, Bot, Lock, CalendarClock, Gift, AtSign,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
 import { useAuthStore, useSidebarStore } from "@/store/auth";
 import { Button } from "@/components/ui/button";
 import { NotificationsPanel } from "@/components/ui/notifications-panel";
-import { cmsApi } from "@/lib/api";
+import { cmsApi, inboxApi } from "@/lib/api";
 import { meetsMinPlan } from "@/components/dashboard/feature-gate";
 
 // ─── Shared logo hook ─────────────────────────────────────────────────────────
@@ -34,7 +35,8 @@ function useSiteLogo() {
 
 // ─── Nav structure ────────────────────────────────────────────────────────────
 
-type NavItem  = { href: string; label: string; icon: React.ElementType; staffOnly?: boolean; minPlan?: string; requireVoz?: boolean };
+type BadgeKey = "total" | "email" | "whatsapp";
+type NavItem  = { href: string; label: string; icon: React.ElementType; staffOnly?: boolean; minPlan?: string; requireVoz?: boolean; badge?: BadgeKey; exact?: boolean };
 type NavGroup = { key: string; label: string; icon: React.ElementType; items: NavItem[] };
 type NavEntry = { type: "item"; item: NavItem } | { type: "group"; group: NavGroup };
 
@@ -54,9 +56,10 @@ const NAV: NavEntry[] = [
       label: "Comunicaciones",
       icon: MessagesSquare,
       items: [
-        { href: "/dashboard/inbox",                label: "Bandeja de entrada",  icon: Inbox },
-        { href: "/dashboard/whatsapp",             label: "WhatsApp",            icon: MessageCircle,    minPlan: "pro" },
-        { href: "/dashboard/campaigns",            label: "Campañas de email",   icon: Mail,             minPlan: "pro" },
+        { href: "/dashboard/inbox",                label: "Bandeja omnicanal",   icon: Inbox,            minPlan: "pro", badge: "total" },
+        { href: "/dashboard/email",                label: "Email",               icon: AtSign,           badge: "email" },
+        { href: "/dashboard/whatsapp",             label: "WhatsApp",            icon: MessageCircle,    minPlan: "pro", badge: "whatsapp" },
+        { href: "/dashboard/campaigns",            label: "Campañas de email",   icon: Mail,             minPlan: "pro", exact: true },
         { href: "/dashboard/campaigns/whatsapp",   label: "Campañas WhatsApp",   icon: MessageCircle,    minPlan: "pro" },
       ],
     },
@@ -191,8 +194,21 @@ export function DashboardSidebar() {
   const toggleGroup = (key: string) =>
     setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
 
-  const isActive = (href: string) =>
-    href === "/dashboard" ? pathname === href : pathname.startsWith(href);
+  const isActive = (href: string, exact?: boolean) =>
+    href === "/dashboard" || exact ? pathname === href : pathname.startsWith(href);
+
+  // Unread badges for Comunicaciones (polled; refreshed when chats are read)
+  const token = useAuthStore((s) => s.tokens?.access ?? "");
+  const { data: unread } = useQuery({
+    queryKey: ["unread-counts", organization?.id],
+    queryFn: () => inboxApi.getUnreadCounts(token, String(organization!.id)),
+    enabled: !!token && !!organization?.id,
+    refetchInterval: 30000,
+  });
+  const badgeFor = (item: NavItem): number => {
+    if (!item.badge || !unread || isItemLocked(item)) return 0;
+    return unread[item.badge] ?? 0;
+  };
 
   const handleLogout = () => {
     logout();
@@ -253,21 +269,24 @@ export function DashboardSidebar() {
         <nav className={cn("flex-1 overflow-y-auto scrollbar-hide p-2 space-y-0.5", isCollapsed && "overflow-x-hidden")}>
           {isCollapsed ? (
             /* ── Collapsed: icon-only list ── */
-            ALL_ITEMS.filter((it) => !it.staffOnly || user?.is_staff).map(({ href, label, icon: Icon }) => {
-              const active = isActive(href);
+            ALL_ITEMS.filter((it) => !it.staffOnly || user?.is_staff).map((it) => {
+              const { href, label, icon: Icon } = it;
+              const active = isActive(href, it.exact);
+              const count  = badgeFor(it);
               return (
                 <Link
                   key={href}
                   href={href}
-                  title={label}
+                  title={count > 0 ? `${label} (${count} sin leer)` : label}
                   className={cn(
-                    "flex items-center justify-center rounded-lg p-2.5 transition-colors",
+                    "relative flex items-center justify-center rounded-lg p-2.5 transition-colors",
                     active
                       ? "bg-orange-500/15 text-orange-400"
                       : "text-slate-400 hover:bg-slate-800 hover:text-slate-100"
                   )}
                 >
                   <Icon className="h-4 w-4 flex-shrink-0" />
+                  {count > 0 && <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-orange-500" />}
                 </Link>
               );
             })
@@ -299,7 +318,8 @@ export function DashboardSidebar() {
               const items       = rawItems.filter((it) => !it.staffOnly || user?.is_staff);
               if (items.length === 0) return null;
               const expanded    = openGroups[key] ?? false;
-              const groupActive = items.some((it) => isActive(it.href));
+              const groupActive = items.some((it) => isActive(it.href, it.exact));
+              const groupUnread = key === "comunicaciones" ? (unread?.total ?? 0) : 0;
 
               return (
                 <div key={key}>
@@ -314,6 +334,9 @@ export function DashboardSidebar() {
                   >
                     <GroupIcon className="h-4 w-4 flex-shrink-0" />
                     <span className="flex-1 text-left">{label}</span>
+                    {!expanded && groupUnread > 0 && (
+                      <span className="h-2 w-2 flex-shrink-0 rounded-full bg-orange-500" />
+                    )}
                     <ChevronDown
                       className={cn(
                         "h-3.5 w-3.5 flex-shrink-0 text-slate-400 transition-transform duration-200",
@@ -326,8 +349,9 @@ export function DashboardSidebar() {
                     <div className="ml-3 mt-0.5 border-l border-slate-700 pl-3 pb-0.5">
                       {items.map((subItem) => {
                         const { href, label: subLabel, icon: SubIcon } = subItem;
-                        const active  = isActive(href);
+                        const active  = isActive(href, subItem.exact);
                         const locked  = isItemLocked(subItem);
+                        const count   = badgeFor(subItem);
                         return (
                           <Link
                             key={href}
@@ -341,6 +365,11 @@ export function DashboardSidebar() {
                           >
                             <SubIcon className="h-3.5 w-3.5 flex-shrink-0" />
                             <span className="flex-1">{subLabel}</span>
+                            {count > 0 && (
+                              <span className="flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full bg-orange-600 px-1 text-[10px] font-bold text-white">
+                                {count > 99 ? "99+" : count}
+                              </span>
+                            )}
                             {locked && !active && <Lock className="h-3 w-3 flex-shrink-0 text-slate-600" />}
                             {active && <span className="h-1.5 w-1.5 flex-shrink-0 rounded-full bg-orange-500" />}
                           </Link>

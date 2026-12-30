@@ -717,6 +717,17 @@ class MessageViewSet(viewsets.ModelViewSet):
         Message.objects.filter(organization=org, is_read=False).update(is_read=True)
         return Response({"status": "ok"})
 
+    @action(detail=False, methods=["get"], url_path="unread-counts")
+    def unread_counts(self, request):
+        """Unread inbound messages per channel, for the sidebar badges."""
+        org = get_current_organization()
+        if not org:
+            return Response({"email": 0, "whatsapp": 0, "total": 0})
+        unread = Message.objects.filter(organization=org, direction="inbound", is_read=False)
+        whatsapp = unread.filter(integration__channel_type="whatsapp").count()
+        email    = unread.exclude(integration__channel_type="whatsapp").count()
+        return Response({"email": email, "whatsapp": whatsapp, "total": email + whatsapp})
+
     @action(detail=False, methods=["post"], url_path="bulk-read")
     def bulk_read(self, request):
         ids = request.data.get("ids", [])

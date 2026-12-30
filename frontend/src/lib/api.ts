@@ -1090,6 +1090,9 @@ export const inboxApi = {
   bulkMarkRead: (token: string, orgId: string, ids: string[]) =>
     api.post<{ updated: number }>('/messages/bulk-read/', { ids }, { token, orgId }),
 
+  getUnreadCounts: (token: string, orgId: string) =>
+    api.get<{ email: number; whatsapp: number; total: number }>('/messages/unread-counts/', { token, orgId }),
+
   getMessageMedia: (token: string, orgId: string, messageId: string) =>
     api.getBlob(`/messages/${messageId}/media/`, { token, orgId }),
 
