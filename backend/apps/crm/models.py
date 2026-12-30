@@ -9,7 +9,50 @@ from django.conf import settings
 from core.models import TenantModel
 
 
-class Lead(TenantModel):
+class WhatsAppConsentFields(models.Model):
+    """
+    Explicit opt-in to receive marketing/business-initiated WhatsApp messages
+    (Meta policy). Separate from the voice-call `outbound_consent`.
+    Default is NO consent: campaigns only reach records with an opt-in.
+    """
+    OPT_IN_SOURCES = [
+        ("manual",   "Registro manual"),
+        ("web_form", "Formulario web"),
+        ("chat",     "Conversación de WhatsApp"),
+        ("import",   "Importación CSV"),
+    ]
+
+    whatsapp_opt_in        = models.BooleanField(default=False, verbose_name="Consentimiento WhatsApp")
+    whatsapp_opt_in_at     = models.DateTimeField(null=True, blank=True)
+    whatsapp_opt_in_source = models.CharField(max_length=20, choices=OPT_IN_SOURCES, blank=True)
+    whatsapp_opt_in_by     = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    whatsapp_opt_out_at    = models.DateTimeField(null=True, blank=True, verbose_name="Baja de WhatsApp")
+
+    class Meta:
+        abstract = True
+
+    def set_whatsapp_opt_in(self, value: bool, source: str = "manual", user=None):
+        """Apply a consent change with its audit trail (does not save)."""
+        from django.utils import timezone
+        if value:
+            self.whatsapp_opt_in        = True
+            self.whatsapp_opt_in_at     = timezone.now()
+            self.whatsapp_opt_in_source = source
+            self.whatsapp_opt_in_by     = user if (user and user.is_authenticated) else None
+            self.whatsapp_opt_out_at    = None
+        else:
+            self.whatsapp_opt_in     = False
+            self.whatsapp_opt_out_at = timezone.now()
+
+    WHATSAPP_CONSENT_FIELDS = [
+        "whatsapp_opt_in", "whatsapp_opt_in_at", "whatsapp_opt_in_source",
+        "whatsapp_opt_in_by", "whatsapp_opt_out_at",
+    ]
+
+
+class Lead(TenantModel, WhatsAppConsentFields):
     STATUS_CHOICES = [
         ("new",       "Nuevo"),
         ("contacted", "Contactado"),
@@ -97,7 +140,7 @@ class Lead(TenantModel):
         return self.full_name or self.email
 
 
-class Customer(TenantModel):
+class Customer(TenantModel, WhatsAppConsentFields):
     STATUS_CHOICES = [
         ("active",   "Activo"),
         ("inactive", "Inactivo"),
@@ -229,7 +272,14 @@ class WhatsAppCampaign(TenantModel):
         related_name="created_wa_campaigns",
     )
     name             = models.CharField(max_length=255)
-    message_template = models.TextField(help_text="Usar {{nombre}}, {{segmento}}, {{empresa}} como variables")
+    # Legacy free-text message (Meta does not deliver free text to cold contacts — kept for old campaigns)
+    message_template = models.TextField(blank=True, help_text="Usar {{nombre}}, {{segmento}}, {{empresa}} como variables")
+    # Approved Meta template used for the actual send
+    template         = models.ForeignKey(
+        "integrations.WhatsAppTemplate", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    # {"header": {"1": {"source": "nombre"}}, "body": {"1": {"source": "texto", "value": "..."}}}
+    template_params  = models.JSONField(default=dict, blank=True)
     target_segment   = models.CharField(max_length=20, choices=SEGMENT_CHOICES, default="all")
     status           = models.CharField(max_length=20, choices=STATUS_CHOICES, default="draft")
     scheduled_at     = models.DateTimeField(null=True, blank=True)
@@ -237,6 +287,7 @@ class WhatsAppCampaign(TenantModel):
     sent_count       = models.PositiveIntegerField(default=0)
     failed_count     = models.PositiveIntegerField(default=0)
     recipient_count  = models.PositiveIntegerField(default=0, help_text="Total de destinatarios al momento del envío")
+    last_error       = models.TextField(blank=True)
 
     class Meta:
         db_table = "whatsapp_campaigns"
@@ -244,6 +295,28 @@ class WhatsAppCampaign(TenantModel):
 
     def __str__(self):
         return f"{self.name} [{self.status}]"
+
+
+class WhatsAppCampaignRecipient(models.Model):
+    """One row per customer per campaign: idempotent sends, per-recipient result, frequency cap."""
+    STATUS_CHOICES = [("sent", "Enviado"), ("failed", "Fallido")]
+
+    id           = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    campaign     = models.ForeignKey(WhatsAppCampaign, on_delete=models.CASCADE, related_name="recipients")
+    customer     = models.ForeignKey(Customer, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    phone        = models.CharField(max_length=32)
+    status       = models.CharField(max_length=10, choices=STATUS_CHOICES)
+    wa_message_id = models.CharField(max_length=255, blank=True)
+    error        = models.TextField(blank=True)
+    sent_at      = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table        = "whatsapp_campaign_recipients"
+        unique_together = [("campaign", "customer")]
+        indexes         = [models.Index(fields=["customer", "status", "sent_at"])]
+
+    def __str__(self):
+        return f"{self.campaign_id} → {self.phone} [{self.status}]"
 
 
 class Opportunity(TenantModel):

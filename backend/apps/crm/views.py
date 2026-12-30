@@ -16,6 +16,7 @@ from django.shortcuts import get_object_or_404
 from django.db.models import Sum
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from django_filters import rest_framework as filters
 
@@ -135,6 +136,15 @@ class LeadViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
                 organization=org, name=name, phone=lead.phone, company=lead.company, assigned_to=lead.assigned_to,
             )
             created = True
+        # Carry the WhatsApp consent (or opt-out) over to the customer
+        if lead.whatsapp_opt_in and not customer.whatsapp_opt_in and not customer.whatsapp_opt_out_at:
+            for f in ("whatsapp_opt_in", "whatsapp_opt_in_at", "whatsapp_opt_in_source", "whatsapp_opt_in_by"):
+                setattr(customer, f, getattr(lead, f))
+            customer.save(update_fields=["whatsapp_opt_in", "whatsapp_opt_in_at", "whatsapp_opt_in_source",
+                                         "whatsapp_opt_in_by", "updated_at"])
+        elif lead.whatsapp_opt_out_at and customer.whatsapp_opt_in:
+            customer.whatsapp_opt_in, customer.whatsapp_opt_out_at = False, lead.whatsapp_opt_out_at
+            customer.save(update_fields=["whatsapp_opt_in", "whatsapp_opt_out_at", "updated_at"])
         Lead.objects.filter(id=lead.id).update(status="converted", updated_at=timezone.now())
         return Response({**CustomerSerializer(customer).data, "created": created}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
@@ -526,80 +536,143 @@ class IncentiveProgramViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
 # ─── WhatsApp Campaigns ───────────────────────────────────────────────────────
 
 class WhatsAppCampaignViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
-    queryset           = WhatsAppCampaign.objects.all()
+    queryset           = WhatsAppCampaign.objects.select_related("template")
     serializer_class   = WhatsAppCampaignSerializer
     permission_classes = [IsReadOnlyOrAbove]
     search_fields      = ["name"]
     filterset_fields   = ["status", "target_segment"]
 
     def get_permissions(self):
-        if self.action in ["create", "update", "partial_update", "destroy", "preview", "send"]:
+        if self.action in ["create", "update", "partial_update", "destroy", "preview", "send", "resume"]:
             return [CanWriteCRM()]
         return super().get_permissions()
 
     def perform_create(self, serializer):
-        org = get_current_organization()
-        # Calculate recipient_count at creation time
+        from .whatsapp_campaigns import compute_audience
+        org     = get_current_organization()
         segment = serializer.validated_data.get("target_segment", "all")
-        qs = Customer.objects.filter(organization=org, phone__gt="")
-        if segment != "all":
-            qs = qs.filter(segment=segment)
-        serializer.save(organization=org, created_by=self.request.user, recipient_count=qs.count())
+        serializer.save(
+            organization=org, created_by=self.request.user,
+            recipient_count=len(compute_audience(org, segment)["eligible"]),
+        )
+
+    def perform_update(self, serializer):
+        campaign = serializer.instance
+        if campaign.status not in ("draft", "scheduled", "failed"):
+            raise ValidationError("Solo se pueden editar campañas que aún no se han enviado.")
+        serializer.save()
+
+    @action(detail=False, methods=["get"])
+    def audience(self, request):
+        """
+        Breakdown of who would receive a campaign for ?segment=… (or ?campaign=<id>):
+        eligible vs. excluded (no consent, opted out, no phone, contacted < 7 days).
+        """
+        from .whatsapp_campaigns import FREQUENCY_CAP_DAYS, audience_summary, compute_audience
+        org      = get_current_organization()
+        campaign = None
+        if request.query_params.get("campaign"):
+            campaign = WhatsAppCampaign.objects.filter(organization=org, id=request.query_params["campaign"]).first()
+        segment = campaign.target_segment if campaign else request.query_params.get("segment", "all")
+        summary = audience_summary(compute_audience(org, segment, campaign=campaign))
+        return Response({**summary, "frequency_cap_days": FREQUENCY_CAP_DAYS})
+
+    @action(detail=False, methods=["get"])
+    def readiness(self, request):
+        """Is the org ready to send campaigns? Drives the notices in the UI."""
+        from apps.integrations.models import Integration, WhatsAppTemplate
+        org = get_current_organization()
+        connected = Integration.objects.filter(organization=org, channel_type="whatsapp", status="connected").exists()
+        approved  = WhatsAppTemplate.objects.filter(organization=org, status="approved").count()
+        pending   = WhatsAppTemplate.objects.filter(organization=org, status="pending").count()
+        consented = Customer.objects.filter(organization=org, whatsapp_opt_in=True).count()
+        return Response({
+            "whatsapp_connected": connected,
+            "approved_templates": approved,
+            "pending_templates":  pending,
+            "customers_with_consent": consented,
+        })
 
     @action(detail=True, methods=["post"])
     def preview(self, request, pk=None):
-        """Returns the rendered message for the first matched recipient."""
+        """Rendered template for the first eligible recipient (or any customer of the segment)."""
+        from .whatsapp_campaigns import compute_audience, render_preview
         campaign = self.get_object()
         org      = get_current_organization()
-        qs = Customer.objects.filter(organization=org, phone__gt="")
-        if campaign.target_segment != "all":
-            qs = qs.filter(segment=campaign.target_segment)
-        sample = qs.first()
+        if not campaign.template:
+            return Response({"rendered": campaign.message_template or "", "recipient": None})
+        eligible = compute_audience(org, campaign.target_segment, campaign=campaign)["eligible"]
+        sample = eligible[0][0] if eligible else None
+        if sample is None:
+            qs = Customer.objects.filter(organization=org)
+            if campaign.target_segment != "all":
+                qs = qs.filter(segment=campaign.target_segment)
+            sample = qs.first()
         if not sample:
-            return Response({"rendered": campaign.message_template, "recipient": None})
-        rendered = (
-            campaign.message_template
-            .replace("{{nombre}}", sample.name)
-            .replace("{{segmento}}", dict(Customer.SEGMENT_CHOICES).get(sample.segment, sample.segment))
-            .replace("{{empresa}}", sample.company or "")
-        )
+            return Response({"rendered": render_preview(campaign, Customer(name="", company="", segment="basic")), "recipient": None})
         return Response({
-            "rendered":  rendered,
+            "rendered":  render_preview(campaign, sample),
             "recipient": {"name": sample.name, "phone": sample.phone, "segment": sample.segment},
         })
 
     @action(detail=True, methods=["post"])
     def send(self, request, pk=None):
-        """
-        Marks campaign as 'sending' and queues messages.
-        WhatsApp integration will be wired once Meta API is configured.
-        """
+        """Validate and start sending the campaign through Meta (background thread)."""
+        from apps.integrations.models import Integration
+        from .whatsapp_campaigns import compute_audience, dispatch_campaign, validate_campaign
+
         campaign = self.get_object()
-        if campaign.status not in ("draft", "scheduled"):
-            return Response({"error": "Solo se pueden enviar campañas en estado borrador o programada."}, status=400)
+        org      = get_current_organization()
+        if campaign.status not in ("draft", "scheduled", "failed"):
+            return Response({"error": "Esta campaña ya fue enviada o se está enviando."}, status=400)
+        if not Integration.objects.filter(organization=org, channel_type="whatsapp", status="connected").exists():
+            return Response({"error": "No hay integración de WhatsApp conectada."}, status=400)
+        error = validate_campaign(campaign)
+        if error:
+            return Response({"error": error}, status=400)
 
-        org = get_current_organization()
-        qs  = Customer.objects.filter(organization=org, phone__gt="")
-        if campaign.target_segment != "all":
-            qs = qs.filter(segment=campaign.target_segment)
+        eligible = len(compute_audience(org, campaign.target_segment, campaign=campaign)["eligible"])
+        if eligible == 0:
+            return Response({"error": "Ningún cliente del segmento cumple los requisitos (consentimiento, teléfono, "
+                                      "sin campaña en los últimos 7 días)."}, status=400)
 
-        recipient_count = qs.count()
-        WhatsAppCampaign.objects.filter(id=campaign.id).update(
-            status="sending",
-            recipient_count=recipient_count,
-        )
+        # Atomic transition guards against double clicks
+        started = WhatsAppCampaign.objects.filter(
+            id=campaign.id, status__in=("draft", "scheduled", "failed"),
+        ).update(status="sending", recipient_count=eligible + campaign.recipients.count(),
+                 last_error="", updated_at=timezone.now())
+        if not started:
+            return Response({"error": "La campaña ya se está enviando."}, status=409)
 
-        # TODO: enqueue actual WhatsApp API calls here once Meta integration is configured
-        # For now, simulate immediate "sent" status
-        WhatsAppCampaign.objects.filter(id=campaign.id).update(
-            status="sent",
-            sent_count=recipient_count,
-            failed_count=0,
-            sent_at=timezone.now(),
-        )
-
+        dispatch_campaign(campaign.id)
         campaign.refresh_from_db()
-        return Response(WhatsAppCampaignSerializer(campaign).data)
+        return Response(WhatsAppCampaignSerializer(campaign, context={"request": request}).data)
+
+    @action(detail=True, methods=["post"])
+    def resume(self, request, pk=None):
+        """Resume a send interrupted (e.g. by a deploy). Already-processed customers are skipped."""
+        from .whatsapp_campaigns import dispatch_campaign, is_stale
+        campaign = self.get_object()
+        if not is_stale(campaign):
+            return Response({"error": "La campaña no está detenida; espera a que termine."}, status=400)
+        WhatsAppCampaign.objects.filter(id=campaign.id).update(last_error="", updated_at=timezone.now())
+        dispatch_campaign(campaign.id)
+        campaign.refresh_from_db()
+        return Response(WhatsAppCampaignSerializer(campaign, context={"request": request}).data)
+
+    @action(detail=True, methods=["get"])
+    def results(self, request, pk=None):
+        """Per-recipient outcome (latest 500)."""
+        campaign = self.get_object()
+        rows = campaign.recipients.select_related("customer").order_by("-sent_at")[:500]
+        return Response([
+            {
+                "customer": r.customer.name if r.customer else "(eliminado)",
+                "phone": r.phone, "status": r.status, "error": r.error,
+                "sent_at": r.sent_at,
+            }
+            for r in rows
+        ])
 
 
 # ─── Opportunities ────────────────────────────────────────────────────────────

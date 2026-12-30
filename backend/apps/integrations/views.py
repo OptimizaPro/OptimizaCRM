@@ -493,6 +493,81 @@ def resolve_whatsapp_contacts(org, wa_ids):
     return result
 
 
+def _handle_message_statuses(statuses):
+    """Mark campaign recipients as failed when Meta reports an async delivery failure."""
+    failed = [st for st in statuses or [] if st.get("status") == "failed" and st.get("id")]
+    if not failed:
+        return
+    from apps.crm.models import WhatsAppCampaign, WhatsAppCampaignRecipient
+    touched = set()
+    for st in failed:
+        err = (st.get("errors") or [{}])[0]
+        detail = (err.get("error_data") or {}).get("details") or err.get("message") or err.get("title") or "Fallo de entrega"
+        code = err.get("code")
+        rows = WhatsAppCampaignRecipient.objects.filter(wa_message_id=st["id"])
+        for r in rows:
+            touched.add(r.campaign_id)
+        rows.update(status="failed", error=(f"[{code}] {detail}" if code else detail)[:1000])
+    for campaign_id in touched:
+        rec = WhatsAppCampaignRecipient.objects.filter(campaign_id=campaign_id)
+        WhatsAppCampaign.objects.filter(id=campaign_id).update(
+            sent_count=rec.filter(status="sent").count(),
+            failed_count=rec.filter(status="failed").count(),
+        )
+
+
+def _handle_template_status_update(waba_id: str, value: dict):
+    """Meta webhook field `message_template_status_update` → keep template status in sync."""
+    status_map = {
+        "APPROVED": "approved", "REJECTED": "rejected", "PENDING": "pending",
+        "PAUSED": "paused", "DISABLED": "rejected", "FLAGGED": "paused",
+        "REINSTATED": "approved", "PENDING_DELETION": "paused",
+    }
+    new_status = status_map.get((value.get("event") or "").upper())
+    if not new_status:
+        return
+    qs = WhatsAppTemplate.objects.all()
+    template_id = str(value.get("message_template_id") or "")
+    if template_id:
+        qs = qs.filter(meta_template_id=template_id)
+    else:
+        qs = qs.filter(name=value.get("message_template_name", ""),
+                       language=value.get("message_template_language", ""))
+    if waba_id:
+        org_ids = Integration.objects.filter(
+            channel_type="whatsapp", config__waba_id=waba_id,
+        ).values_list("organization_id", flat=True)
+        qs = qs.filter(organization_id__in=list(org_ids))
+    reason = value.get("reason") or ""
+    qs.update(
+        status=new_status,
+        rejection_reason=("" if reason in ("NONE", "") else reason) if new_status == "rejected" else "",
+    )
+
+
+def _components_with_examples(components):
+    """
+    Meta rejects templates whose HEADER/BODY use {{n}} variables without
+    example values. Add neutral examples when the template has none.
+    """
+    import copy
+    import re as _re
+    out = copy.deepcopy(components or [])
+    samples = ["Carlos", "Empresa Ejemplo", "VIP", "15 de enero", "Q100", "Guatemala"]
+    for comp in out:
+        ctype = (comp.get("type") or "").upper()
+        text = comp.get("text") or ""
+        nums = sorted({int(n) for n in _re.findall(r"\{\{\s*(\d+)\s*\}\}", text)})
+        if not nums or comp.get("example"):
+            continue
+        values = [samples[(n - 1) % len(samples)] for n in nums]
+        if ctype == "BODY":
+            comp["example"] = {"body_text": [values]}
+        elif ctype == "HEADER":
+            comp["example"] = {"header_text": values[:1]}
+    return out
+
+
 # ─── ViewSets ─────────────────────────────────────────────────────────────────
 
 class IntegrationViewSet(viewsets.ModelViewSet):
@@ -968,6 +1043,61 @@ class WhatsAppTemplateViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(organization=get_current_organization())
 
+    @action(detail=False, methods=["post"])
+    def sync(self, request):
+        """Pull the current status of every template from Meta (approved / rejected / paused…)."""
+        org = get_current_organization()
+        integration = Integration.objects.filter(organization=org, channel_type="whatsapp", status="connected").first()
+        if not integration:
+            return Response({"error": "No hay integración de WhatsApp conectada."}, status=400)
+        waba_id      = integration.config.get("waba_id", "").strip()
+        access_token = integration.config.get("access_token", "").strip()
+        if not waba_id or not access_token:
+            return Response({"error": "Configura el WABA ID y el Access Token en la integración de WhatsApp."}, status=400)
+
+        remote, url = [], (
+            f"{META_GRAPH_BASE}/{waba_id}/message_templates"
+            "?fields=id,name,language,status,rejected_reason&limit=200"
+        )
+        try:
+            while url and len(remote) < 2000:
+                req = urllib.request.Request(url, headers={
+                    "Authorization": f"Bearer {access_token}", "User-Agent": "OptimizaCRM/1.0",
+                })
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode())
+                remote.extend(data.get("data", []))
+                url = (data.get("paging") or {}).get("next")
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read().decode()).get("error", {}).get("message", str(e))
+            except Exception:
+                msg = str(e)
+            return Response({"error": f"Meta respondió con un error: {msg}"}, status=400)
+        except Exception as exc:
+            return Response({"error": f"Error de conexión con Meta: {exc}"}, status=400)
+
+        status_map = {"APPROVED": "approved", "REJECTED": "rejected", "PENDING": "pending",
+                      "PAUSED": "paused", "DISABLED": "rejected", "IN_APPEAL": "pending"}
+        by_id   = {str(t.get("id")): t for t in remote}
+        by_name = {(t.get("name"), t.get("language")): t for t in remote}
+        updated = 0
+        for tpl in WhatsAppTemplate.objects.filter(organization=org).exclude(status="draft"):
+            r = by_id.get(tpl.meta_template_id) or by_name.get((tpl.name, tpl.language))
+            if not r:
+                continue
+            new_status = status_map.get((r.get("status") or "").upper(), tpl.status)
+            reason = r.get("rejected_reason") or ""
+            fields = {
+                "status": new_status,
+                "meta_template_id": str(r.get("id") or tpl.meta_template_id),
+                "rejection_reason": "" if reason in ("NONE", "") or new_status != "rejected" else reason,
+            }
+            if any(getattr(tpl, k) != v for k, v in fields.items()):
+                WhatsAppTemplate.objects.filter(id=tpl.id).update(**fields)
+                updated += 1
+        return Response({"updated": updated, "remote_templates": len(remote)})
+
     @action(detail=True, methods=["post"])
     def submit(self, request, pk=None):
         """Submit template to Meta Graph API for approval."""
@@ -993,7 +1123,7 @@ class WhatsAppTemplateViewSet(viewsets.ModelViewSet):
             "category": template.category,
             "allow_category_change": True,
             "language": template.language,
-            "components": template.components,
+            "components": _components_with_examples(template.components),
         }).encode()
 
         try:
@@ -1356,6 +1486,9 @@ def whatsapp_webhook(request):
 
         for entry in payload.get("entry", []):
             for change in entry.get("changes", []):
+                if change.get("field") == "message_template_status_update":
+                    _handle_template_status_update(entry.get("id", ""), change.get("value", {}))
+                    continue
                 if change.get("field") != "messages":
                     continue
 
@@ -1374,6 +1507,9 @@ def whatsapp_webhook(request):
                         "WhatsApp webhook: no integration for phone_number_id=%s", phone_number_id
                     )
                     continue
+
+                # Delivery receipts: async failures of campaign messages (e.g. 131049)
+                _handle_message_statuses(value.get("statuses", []))
 
                 # Build wa_id → display name map from contacts array
                 contacts_map = {
@@ -1428,6 +1564,18 @@ def whatsapp_webhook(request):
                             content=body_text[:200],
                             status="success",
                         )
+                        # "BAJA" / "STOP" / "Detener promociones" → opt the contact out of campaigns
+                        if msg_type in ("text", "button", "interactive"):
+                            from apps.crm.whatsapp_campaigns import apply_whatsapp_opt_out, is_opt_out_message
+                            if is_opt_out_message(body_text):
+                                changed = apply_whatsapp_opt_out(integration.organization, wa_id)
+                                Message.objects.filter(integration=integration, external_id=wa_msg_id).update(
+                                    metadata={
+                                        "wa_id": wa_id, "sender_name": sender_name, "msg_type": msg_type,
+                                        **extra_meta, "opt_out": True,
+                                    },
+                                )
+                                logger.info("WhatsApp opt-out from %s (%s records)", wa_id, changed)
 
         return JsonResponse({"ok": True})
 

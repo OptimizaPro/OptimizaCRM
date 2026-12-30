@@ -14,6 +14,7 @@ import { useOpenRecordFromUrl } from "@/lib/use-open-from-url";
 import { crmApi, aiApi, csvApi, organizationApi, type Customer, type ConsumptionRecord, type ConsumptionSummaryComparison } from "@/lib/api";
 import type { CustomerSegment } from "@/lib/api";
 import { DriveDocumentsPanel } from "@/components/dashboard/drive-documents-panel";
+import { WhatsAppConsentControl } from "@/components/dashboard/whatsapp-consent-control";
 import { formatCurrency } from "@/lib/utils";
 import {
   Plus, Brain, Upload, Download, X, Loader2,
@@ -652,6 +653,9 @@ function CustomerPanel({
                   disabled={!editing} rows={4} placeholder="Notas internas..."
                   className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 placeholder-slate-500 disabled:opacity-70 disabled:cursor-default resize-none" />
               </div>
+
+              {/* WhatsApp marketing consent (Meta policy) */}
+              <WhatsAppConsentControl key={customer.id} kind="customer" record={customer} />
 
               {/* Google Drive documents */}
               <DriveDocumentsPanel entityType="customer" entityId={customer.id} />

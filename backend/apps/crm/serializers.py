@@ -14,8 +14,49 @@ from .models import (
     WhatsAppCampaign,
 )
 
+WHATSAPP_CONSENT_FIELDS = [
+    "whatsapp_opt_in", "whatsapp_opt_in_at", "whatsapp_opt_in_source",
+    "whatsapp_opt_in_by_name", "whatsapp_opt_out_at",
+]
+WHATSAPP_CONSENT_READ_ONLY = ["whatsapp_opt_in_at", "whatsapp_opt_out_at"]
 
-class LeadSerializer(serializers.ModelSerializer):
+
+class WhatsAppConsentSerializerMixin(serializers.Serializer):
+    """
+    `whatsapp_opt_in` is writable; changing it records date, source and the
+    user who did it (audit trail Meta may ask for). Optional input
+    `whatsapp_opt_in_source` (manual | web_form | chat | import), default manual.
+    """
+    whatsapp_opt_in_by_name = serializers.SerializerMethodField()
+
+    def get_whatsapp_opt_in_by_name(self, obj):
+        user = getattr(obj, "whatsapp_opt_in_by", None)
+        return (getattr(user, "full_name", "") or getattr(user, "email", "")) if user else ""
+
+    def _pop_consent(self, validated_data):
+        return validated_data.pop("whatsapp_opt_in", None), validated_data.pop("whatsapp_opt_in_source", None)
+
+    def _apply_consent(self, instance, value, source):
+        # Only act on real changes (a never-consented record saved with False is not an opt-out)
+        if value is None or bool(value) == instance.whatsapp_opt_in:
+            return instance
+        request = self.context.get("request")
+        instance.set_whatsapp_opt_in(bool(value), source or "manual", getattr(request, "user", None))
+        instance.save(update_fields=instance.WHATSAPP_CONSENT_FIELDS + ["updated_at"])
+        return instance
+
+    def create(self, validated_data):
+        value, source = self._pop_consent(validated_data)
+        instance = super().create(validated_data)
+        return self._apply_consent(instance, value or None, source)
+
+    def update(self, instance, validated_data):
+        value, source = self._pop_consent(validated_data)
+        instance = super().update(instance, validated_data)
+        return self._apply_consent(instance, value, source)
+
+
+class LeadSerializer(WhatsAppConsentSerializerMixin, serializers.ModelSerializer):
     assigned_to_detail  = UserSerializer(source="assigned_to", read_only=True)
     full_name           = serializers.ReadOnlyField()
     engagement_score    = serializers.ReadOnlyField()
@@ -38,13 +79,15 @@ class LeadSerializer(serializers.ModelSerializer):
             "assigned_to", "assigned_to_detail", "custom_fields",
             "email_opens", "link_clicks", "page_visits", "engagement_score",
             "outbound_consent", "consent_date",
+            *WHATSAPP_CONSENT_FIELDS,
             "opportunity_stage", "opportunity_id",
             "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "lead_ref_id", "score", "engagement_score", "created_at", "updated_at"]
+        read_only_fields = ["id", "lead_ref_id", "score", "engagement_score", "created_at", "updated_at",
+                            *WHATSAPP_CONSENT_READ_ONLY]
 
 
-class CustomerSerializer(serializers.ModelSerializer):
+class CustomerSerializer(WhatsAppConsentSerializerMixin, serializers.ModelSerializer):
     assigned_to_detail = UserSerializer(source="assigned_to", read_only=True)
 
     class Meta:
@@ -54,9 +97,10 @@ class CustomerSerializer(serializers.ModelSerializer):
             "segment", "segment_auto",
             "churn_risk", "lifetime_value", "address", "notes",
             "assigned_to", "assigned_to_detail", "custom_fields",
+            *WHATSAPP_CONSENT_FIELDS,
             "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "churn_risk", "created_at", "updated_at"]
+        read_only_fields = ["id", "churn_risk", "created_at", "updated_at", *WHATSAPP_CONSENT_READ_ONLY]
 
 
 class ConsumptionRecordSerializer(serializers.ModelSerializer):
@@ -81,15 +125,39 @@ class IncentiveProgramSerializer(serializers.ModelSerializer):
 
 
 class WhatsAppCampaignSerializer(serializers.ModelSerializer):
+    template_detail = serializers.SerializerMethodField()
+    can_resume      = serializers.SerializerMethodField()
+
+    def get_template_detail(self, obj):
+        t = obj.template
+        if not t:
+            return None
+        return {"id": str(t.id), "name": t.name, "language": t.language, "status": t.status, "components": t.components}
+
+    def get_can_resume(self, obj):
+        from .whatsapp_campaigns import is_stale
+        return is_stale(obj)
+
+    def validate_template(self, template):
+        request = self.context.get("request")
+        org = getattr(request, "organization", None) if request else None
+        from core.middleware import get_current_organization
+        org = org or get_current_organization()
+        if template and org and template.organization_id != org.id:
+            raise serializers.ValidationError("Plantilla no encontrada.")
+        return template
+
     class Meta:
         model  = WhatsAppCampaign
         fields = [
             "id", "name", "message_template", "target_segment",
+            "template", "template_detail", "template_params",
             "status", "scheduled_at", "sent_at",
-            "sent_count", "failed_count", "recipient_count",
+            "sent_count", "failed_count", "recipient_count", "last_error", "can_resume",
             "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "sent_at", "sent_count", "failed_count", "recipient_count", "created_at", "updated_at"]
+        read_only_fields = ["id", "status", "sent_at", "sent_count", "failed_count", "recipient_count",
+                            "last_error", "created_at", "updated_at"]
 
 
 class OpportunitySerializer(serializers.ModelSerializer):

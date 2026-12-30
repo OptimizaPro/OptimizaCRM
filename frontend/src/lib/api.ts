@@ -211,7 +211,16 @@ export interface Membership {
   organization: Organization;
 }
 
-export interface Lead {
+/** Explicit WhatsApp marketing opt-in (Meta policy) with its audit trail. */
+export interface WhatsAppConsent {
+  whatsapp_opt_in: boolean;
+  whatsapp_opt_in_at: string | null;
+  whatsapp_opt_in_source: "" | "manual" | "web_form" | "chat" | "import";
+  whatsapp_opt_in_by_name: string;
+  whatsapp_opt_out_at: string | null;
+}
+
+export interface Lead extends Partial<WhatsAppConsent> {
   id: string;
   lead_ref_id?: string;
   first_name: string;
@@ -239,7 +248,7 @@ export interface Lead {
 
 export type CustomerSegment = "basic" | "frequent" | "vip" | "premium";
 
-export interface Customer {
+export interface Customer extends Partial<WhatsAppConsent> {
   id: string;
   name: string;
   email: string;
@@ -323,19 +332,56 @@ export interface IncentiveProgram {
 
 export type WACampaignStatus = "draft" | "scheduled" | "sending" | "sent" | "failed";
 
+/** How a template variable {{n}} is filled for each customer. */
+export interface WAParamSpec {
+  source: "nombre" | "empresa" | "segmento" | "texto";
+  value?: string;
+}
+
 export interface WhatsAppCampaign {
   id: string;
   name: string;
-  message_template: string;
+  message_template: string; // legacy free text (not sendable)
   target_segment: "all" | CustomerSegment;
+  template: string | null;
+  template_detail: { id: string; name: string; language: string; status: string; components: TemplateComponent[] } | null;
+  template_params: { header?: Record<string, WAParamSpec>; body?: Record<string, WAParamSpec> };
   status: WACampaignStatus;
   scheduled_at: string | null;
   sent_at: string | null;
   sent_count: number;
   failed_count: number;
   recipient_count: number;
+  last_error: string;
+  can_resume: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface WACampaignAudience {
+  total: number;
+  eligible: number;
+  no_consent: number;
+  opted_out: number;
+  no_phone: number;
+  recently_contacted: number;
+  already_processed: number;
+  frequency_cap_days: number;
+}
+
+export interface WACampaignReadiness {
+  whatsapp_connected: boolean;
+  approved_templates: number;
+  pending_templates: number;
+  customers_with_consent: number;
+}
+
+export interface WACampaignResult {
+  customer: string;
+  phone: string;
+  status: "sent" | "failed";
+  error: string;
+  sent_at: string;
 }
 
 export type OppStage = "new" | "contacted" | "qualified" | "proposal" | "negotiation" | "won" | "lost";
@@ -744,6 +790,21 @@ export const crmApi = {
   sendWACampaign: (token: string, orgId: string, id: string) =>
     api.post<WhatsAppCampaign>(`/wa-campaigns/${id}/send/`, {}, { token, orgId }),
 
+  resumeWACampaign: (token: string, orgId: string, id: string) =>
+    api.post<WhatsAppCampaign>(`/wa-campaigns/${id}/resume/`, {}, { token, orgId }),
+
+  getWACampaignAudience: (token: string, orgId: string, params: { segment?: string; campaign?: string }) =>
+    api.get<WACampaignAudience>(
+      `/wa-campaigns/audience/?${new URLSearchParams(params as Record<string, string>).toString()}`,
+      { token, orgId },
+    ),
+
+  getWACampaignReadiness: (token: string, orgId: string) =>
+    api.get<WACampaignReadiness>("/wa-campaigns/readiness/", { token, orgId }),
+
+  getWACampaignResults: (token: string, orgId: string, id: string) =>
+    api.get<WACampaignResult[]>(`/wa-campaigns/${id}/results/`, { token, orgId }),
+
   getOpportunities: (token: string, orgId: string, params?: {
     stage?:       string;
     search?:      string;
@@ -1080,6 +1141,9 @@ export const whatsappTemplatesApi = {
 
   deleteWhatsAppTemplate: (token: string, orgId: string, id: string) =>
     api.delete<void>(`/whatsapp-templates/${id}/`, { token, orgId }),
+
+  syncWhatsAppTemplates: (token: string, orgId: string) =>
+    api.post<{ updated: number; remote_templates: number }>("/whatsapp-templates/sync/", {}, { token, orgId }),
 
   submitWhatsAppTemplate: (token: string, orgId: string, id: string) =>
     api.post<WhatsAppTemplate>(`/whatsapp-templates/${id}/submit/`, undefined, { token, orgId }),

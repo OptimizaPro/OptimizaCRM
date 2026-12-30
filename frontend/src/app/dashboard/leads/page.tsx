@@ -13,6 +13,7 @@ import { useAuthStore } from "@/store/auth";
 import { useOpenRecordFromUrl } from "@/lib/use-open-from-url";
 import { crmApi, aiApi, csvApi, outboundApi, voiceWidgetApi, settingsApi, type Lead, type MembershipDetail } from "@/lib/api";
 import { DriveDocumentsPanel } from "@/components/dashboard/drive-documents-panel";
+import { WhatsAppConsentControl } from "@/components/dashboard/whatsapp-consent-control";
 import {
   Plus, Brain, Search, ChevronDown, ChevronUp, Loader2,
   Upload, Download, X, Pencil, Trash2, Phone, Mail,
@@ -693,6 +694,9 @@ function LeadPanel({
               </div>
             )}
           </div>
+
+          {/* WhatsApp marketing consent (Meta policy) */}
+          <WhatsAppConsentControl key={lead.id} kind="lead" record={lead} />
 
           {/* Google Drive documents */}
           <DriveDocumentsPanel entityType="lead" entityId={lead.id} />

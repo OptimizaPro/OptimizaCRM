@@ -15,7 +15,7 @@ import {
 import Link from "next/link";
 import {
   Plus, X, Pencil, Trash2, Send, AlertTriangle,
-  WifiOff, ExternalLink, ChevronDown, ChevronUp,
+  WifiOff, ExternalLink, ChevronDown, ChevronUp, RefreshCw,
 } from "lucide-react";
 
 // ─── Tab navigation (shared with conversations page) ──────────────────────────
@@ -524,6 +524,12 @@ export default function PlantillasPage() {
     onSuccess: invalidate,
   });
 
+  // Pull approval status from Meta (also arrives via webhook when the app is subscribed)
+  const syncMutation = useMutation({
+    mutationFn: () => whatsappTemplatesApi.syncWhatsAppTemplates(tokens!.access, String(organization!.id)),
+    onSuccess: () => { invalidate(); qc.invalidateQueries({ queryKey: ["wa-campaign-readiness"] }); },
+  });
+
   const openNew  = () => { setEditing(null); setPanelOpen(true); };
   const openEdit = (t: WhatsAppTemplate) => { setEditing(t); setPanelOpen(true); };
 
@@ -545,15 +551,39 @@ export default function PlantillasPage() {
               Plantillas aprobadas por Meta para iniciar conversaciones.
             </p>
           </div>
-          <Button
-            size="sm"
-            onClick={openNew}
-            className="bg-orange-600 hover:bg-orange-500 text-white gap-1.5"
-          >
-            <Plus className="h-4 w-4" />
-            Nueva plantilla
-          </Button>
+          <div className="flex items-center gap-2">
+            {isConnected && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => syncMutation.mutate()}
+                disabled={syncMutation.isPending}
+                className="gap-1.5 border-slate-700 text-slate-300"
+                title="Actualizar el estado de aprobación desde Meta"
+              >
+                <RefreshCw className={`h-4 w-4 ${syncMutation.isPending ? "animate-spin" : ""}`} />
+                Sincronizar con Meta
+              </Button>
+            )}
+            <Button
+              size="sm"
+              onClick={openNew}
+              className="bg-orange-600 hover:bg-orange-500 text-white gap-1.5"
+            >
+              <Plus className="h-4 w-4" />
+              Nueva plantilla
+            </Button>
+          </div>
         </div>
+
+        {syncMutation.isSuccess && (
+          <p className="mb-4 text-xs text-green-400">
+            Estado sincronizado con Meta · {syncMutation.data.updated} plantilla(s) actualizada(s).
+          </p>
+        )}
+        {syncMutation.isError && (
+          <p className="mb-4 text-xs text-red-400">{(syncMutation.error as Error).message}</p>
+        )}
 
         {/* Error banner */}
         {(saveMutation.error || submitMutation.error || submitDirectMutation.error) && (
