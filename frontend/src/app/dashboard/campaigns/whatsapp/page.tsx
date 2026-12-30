@@ -413,7 +413,7 @@ export default function WhatsAppCampaignsPage() {
           <div className="py-20 text-center">
             <MessageCircle className="mx-auto h-12 w-12 text-slate-700 mb-3" />
             <p className="text-slate-400 font-medium">Sin campañas de WhatsApp</p>
-            <p className="text-sm text-slate-600 mt-1">Crea tu primera campaña para llegar a tus clientes</p>
+            <p className="text-sm text-slate-400 mt-1">Crea tu primera campaña para llegar a tus clientes</p>
           </div>
         ) : (
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
