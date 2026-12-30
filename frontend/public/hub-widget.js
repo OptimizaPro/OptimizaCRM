@@ -158,6 +158,8 @@
       '.btn-send{background:'+color+';color:#fff}',
       '.btn-end{background:#dc2626;color:#fff}',
       '.err{color:#f87171;font-size:12px;margin-bottom:8px}',
+      '.wa-consent{display:flex;gap:8px;align-items:flex-start;font-size:11px;line-height:1.4;color:#94a3b8;margin:0 0 10px;cursor:pointer}',
+      '.wa-consent input{width:auto;margin:2px 0 0;accent-color:'+color+'}',
       '.ok{text-align:center;padding:20px 16px;color:#4ade80;font-size:14px;font-weight:500}',
 
       // Reasons pills
@@ -327,6 +329,7 @@
             '<input id="f-email"   type="email" placeholder="Email *" />' +
             '<input id="f-phone"   type="tel"   placeholder="Teléfono (opcional)" />' +
             '<input id="f-company"             placeholder="Empresa (opcional)" />' +
+            '<label class="wa-consent"><input id="f-wa-consent" type="checkbox" /><span>Acepto recibir mensajes de ' + esc(cfg.org_name || 'esta empresa') + ' por WhatsApp. Puedo darme de baja en cualquier momento respondiendo BAJA.</span></label>' +
             '<textarea id="f-msg" placeholder="Mensaje (opcional)"></textarea>' +
             '<div id="f-err" class="err" style="display:none"></div>' +
             '<button class="btn btn-send" id="f-send">' + esc(ch.button_text || 'Enviar mensaje') + '</button>' +
@@ -345,6 +348,7 @@
         var phone   = inner.querySelector('#f-phone').value.trim();
         var company = inner.querySelector('#f-company').value.trim();
         var msg     = inner.querySelector('#f-msg').value.trim();
+        var waOptIn = inner.querySelector('#f-wa-consent').checked;
         var errEl = inner.querySelector('#f-err');
         var btn   = inner.querySelector('#f-send');
 
@@ -355,7 +359,7 @@
         fetch(API_URL + '/widget/submit/', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token: TOKEN, name: name, email: email, phone: phone, company: company, reason: selReason, message: msg }),
+          body: JSON.stringify({ token: TOKEN, name: name, email: email, phone: phone, company: company, reason: selReason, message: msg, whatsapp_opt_in: waOptIn }),
         })
           .then(function(r){ return r.json(); })
           .then(function(res){

@@ -65,6 +65,8 @@
       '.close-btn{position:absolute;top:14px;right:14px;background:rgba(255,255,255,.2);border:none;border-radius:50%;width:24px;height:24px;cursor:pointer;color:#fff;font-size:14px;display:flex;align-items:center;justify-content:center}',
       '.close-btn:hover{background:rgba(255,255,255,.35)}',
       '.reasons-label{font-size:11px;color:#94a3b8;margin-bottom:6px;display:block}',
+      '.wa-consent{display:flex;gap:8px;align-items:flex-start;font-size:11px;line-height:1.4;color:#94a3b8;margin:0 0 10px;cursor:pointer}',
+      '.wa-consent input{width:auto;margin:2px 0 0;accent-color:' + color + '}',
       '.reasons{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}',
       '.reason-btn{border:1px solid #334155;background:rgba(15,23,42,.6);border-radius:20px;padding:5px 10px;font-size:11px;color:#94a3b8;cursor:pointer;transition:border-color .15s,color .15s;white-space:nowrap}',
       '.reason-btn:hover{border-color:#64748b;color:#e2e8f0}',
@@ -115,6 +117,7 @@
             '<input id="ocw-email"   type="email" placeholder="Email *" required />',
             '<input id="ocw-company" placeholder="Empresa (opcional)" />',
             '<input id="ocw-phone"   type="tel"   placeholder="Teléfono (opcional)" />',
+            '<label class="wa-consent"><input id="ocw-wa-consent" type="checkbox" /><span>Acepto recibir mensajes de ' + escHtml(cfg.org_name || 'esta empresa') + ' por WhatsApp. Puedo darme de baja en cualquier momento respondiendo BAJA.</span></label>',
             (cfg.contact_reasons && cfg.contact_reasons.filter(function(r){return r.trim();}).length > 0
               ? '<span class="reasons-label">¿En qué podemos ayudarte?</span><div class="reasons" id="ocw-reasons">' +
                 cfg.contact_reasons.filter(function(r){return r.trim();}).map(function(r){
@@ -168,6 +171,7 @@
         var company = panel.querySelector('#ocw-company').value.trim();
         var phone   = panel.querySelector('#ocw-phone').value.trim();
         var msg     = panel.querySelector('#ocw-msg').value.trim();
+        var waOptIn = panel.querySelector('#ocw-wa-consent').checked;
         var errEl   = panel.querySelector('#ocw-err');
         var btn     = panel.querySelector('#ocw-submit');
 
@@ -184,7 +188,7 @@
         fetch(API_URL + '/widget/submit/', {
           method:  'POST',
           headers: { 'Content-Type': 'application/json' },
-          body:    JSON.stringify({ token: TOKEN, name: name, email: email, company: company, phone: phone, reason: selectedReason, message: msg }),
+          body:    JSON.stringify({ token: TOKEN, name: name, email: email, company: company, phone: phone, reason: selectedReason, message: msg, whatsapp_opt_in: waOptIn }),
         })
           .then(function (r) { return r.json(); })
           .then(function (res) {

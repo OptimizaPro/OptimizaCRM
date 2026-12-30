@@ -29,6 +29,7 @@ const LEAD_FIELDS = [
   { value: "company",    label: "Empresa" },
   { value: "title",      label: "Cargo" },
   { value: "notes",      label: "Notas" },
+  { value: "whatsapp_opt_in", label: "Consentimiento WhatsApp (casilla)" },
 ];
 
 function newField(): EmbedFieldDef {
@@ -85,7 +86,21 @@ export function EmbedFormEditor({ initial, onClose, onSaved }: Props) {
   });
 
   function updateField(idx: number, patch: Partial<EmbedFieldDef>) {
+    // The WhatsApp consent must be a free, optional checkbox (Meta policy)
+    if (patch.lead_field === "whatsapp_opt_in") patch = { ...patch, field_type: "checkbox", required: false, options: [] };
     setFields((prev) => prev.map((f, i) => (i === idx ? { ...f, ...patch } : f)));
+  }
+
+  const hasWaConsent = fields.some((f) => f.lead_field === "whatsapp_opt_in");
+  function addWaConsentField() {
+    setFields((prev) => [...prev, {
+      ...newField(),
+      key: "whatsapp_opt_in",
+      field_type: "checkbox",
+      lead_field: "whatsapp_opt_in",
+      label: `Acepto recibir mensajes de ${organization?.name ?? "la empresa"} por WhatsApp. Puedo darme de baja en cualquier momento respondiendo BAJA.`,
+    }]);
+    setExpandedIdx(fields.length);
   }
 
   function moveField(idx: number, dir: -1 | 1) {
@@ -232,8 +247,10 @@ export function EmbedFormEditor({ initial, onClose, onSaved }: Props) {
                       )}
 
                       <label className="flex items-center gap-2 cursor-pointer">
-                        <input type="checkbox" checked={field.required ?? false} onChange={(e) => updateField(idx, { required: e.target.checked })} className="h-4 w-4 rounded border-slate-600 accent-orange-500" />
-                        <span className="text-xs text-slate-400">Campo obligatorio</span>
+                        <input type="checkbox" checked={field.required ?? false} disabled={field.lead_field === "whatsapp_opt_in"} onChange={(e) => updateField(idx, { required: e.target.checked })} className="h-4 w-4 rounded border-slate-600 accent-orange-500 disabled:opacity-40" />
+                        <span className="text-xs text-slate-400">
+                          {field.lead_field === "whatsapp_opt_in" ? "El consentimiento nunca puede ser obligatorio" : "Campo obligatorio"}
+                        </span>
                       </label>
                     </div>
                   )}
@@ -246,6 +263,21 @@ export function EmbedFormEditor({ initial, onClose, onSaved }: Props) {
               >
                 <Plus className="h-3.5 w-3.5" /> Añadir campo
               </button>
+
+              {!hasWaConsent && (
+                <button
+                  onClick={addWaConsentField}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-green-900/60 py-2.5 text-xs font-medium text-green-500 hover:border-green-600 hover:text-green-400 transition-colors"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Añadir casilla de consentimiento de WhatsApp
+                </button>
+              )}
+              {hasWaConsent && (
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  La casilla de WhatsApp es opcional y aparece desmarcada. Si el visitante la marca y deja su teléfono,
+                  el lead queda con consentimiento para campañas, guardando el texto aceptado, su IP y la fecha.
+                </p>
+              )}
             </>
           )}
 

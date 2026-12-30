@@ -54,6 +54,27 @@ class TenantViewSetMixin:
 
 # ─── Leads ────────────────────────────────────────────────────────────────────
 
+def _apply_csv_whatsapp_consent(record, row, user) -> int:
+    """
+    Optional CSV columns: whatsapp_opt_in (si/no/true/1) and whatsapp_opt_in_date
+    (YYYY-MM-DD, when the consent was originally obtained). Needs a phone.
+    """
+    from datetime import datetime
+    from .whatsapp_campaigns import is_truthy
+    if not is_truthy(row.get("whatsapp_opt_in", "")) or not (record.phone or "").strip():
+        return 0
+    record.set_whatsapp_opt_in(True, "import", user)
+    raw_date = (row.get("whatsapp_opt_in_date") or "").strip()
+    if raw_date:
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                record.whatsapp_opt_in_at = timezone.make_aware(datetime.strptime(raw_date, fmt))
+                break
+            except ValueError:
+                continue
+    return 1
+
+
 class LeadFilter(filters.FilterSet):
     status      = filters.CharFilter()
     source      = filters.CharFilter()
@@ -173,9 +194,9 @@ class LeadViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
         org = get_current_organization()
         decoded = serializer.validated_data["file"].read().decode("utf-8")
         reader  = csv.DictReader(io.StringIO(decoded))
-        created = 0
+        created = consented = 0
         for row in reader:
-            Lead.objects.create(
+            lead = Lead(
                 organization=org,
                 first_name=row.get("first_name", ""),
                 last_name=row.get("last_name", ""),
@@ -185,8 +206,10 @@ class LeadViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
                 source=row.get("source", "web"),
                 status=row.get("status", "new"),
             )
+            consented += _apply_csv_whatsapp_consent(lead, row, request.user)
+            lead.save()
             created += 1
-        return Response({"imported": created})
+        return Response({"imported": created, "whatsapp_consent": consented})
 
     @action(detail=True, methods=["post"], url_path="track", permission_classes=[])
     def track(self, request, pk=None):
@@ -280,9 +303,9 @@ class CustomerViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
         org     = get_current_organization()
         decoded = serializer.validated_data["file"].read().decode("utf-8")
         reader  = csv.DictReader(io.StringIO(decoded))
-        created = 0
+        created = consented = 0
         for row in reader:
-            Customer.objects.create(
+            customer = Customer(
                 organization=org,
                 name=row.get("name", ""),
                 email=row.get("email", ""),
@@ -290,8 +313,10 @@ class CustomerViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
                 company=row.get("company", ""),
                 status=row.get("status", "active"),
             )
+            consented += _apply_csv_whatsapp_consent(customer, row, request.user)
+            customer.save()
             created += 1
-        return Response({"imported": created})
+        return Response({"imported": created, "whatsapp_consent": consented})
 
     @action(detail=False, methods=["get"])
     def export(self, request):
@@ -299,9 +324,12 @@ class CustomerViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
         customers = Customer.objects.filter(organization=org)
         output    = io.StringIO()
         writer    = csv.writer(output)
-        writer.writerow(["name", "email", "phone", "company", "status", "segment", "lifetime_value", "churn_risk"])
+        writer.writerow(["name", "email", "phone", "company", "status", "segment", "lifetime_value", "churn_risk",
+                         "whatsapp_opt_in", "whatsapp_opt_in_date"])
         for c in customers:
-            writer.writerow([c.name, c.email, c.phone, c.company, c.status, c.segment, c.lifetime_value, c.churn_risk])
+            writer.writerow([c.name, c.email, c.phone, c.company, c.status, c.segment, c.lifetime_value, c.churn_risk,
+                             "si" if c.whatsapp_opt_in else "no",
+                             c.whatsapp_opt_in_at.date().isoformat() if c.whatsapp_opt_in and c.whatsapp_opt_in_at else ""])
         response = HttpResponse(output.getvalue(), content_type="text/csv")
         response["Content-Disposition"] = 'attachment; filename="customers.csv"'
         return response
@@ -543,7 +571,7 @@ class WhatsAppCampaignViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
     filterset_fields   = ["status", "target_segment"]
 
     def get_permissions(self):
-        if self.action in ["create", "update", "partial_update", "destroy", "preview", "send", "resume"]:
+        if self.action in ["create", "update", "partial_update", "destroy", "preview", "send", "resume", "test"]:
             return [CanWriteCRM()]
         return super().get_permissions()
 
@@ -650,15 +678,44 @@ class WhatsAppCampaignViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def resume(self, request, pk=None):
-        """Resume a send interrupted (e.g. by a deploy). Already-processed customers are skipped."""
+        """
+        Resume a campaign paused by the quality guard or interrupted (e.g. by a
+        deploy). Already-processed customers are skipped.
+        """
         from .whatsapp_campaigns import dispatch_campaign, is_stale
         campaign = self.get_object()
-        if not is_stale(campaign):
-            return Response({"error": "La campaña no está detenida; espera a que termine."}, status=400)
-        WhatsAppCampaign.objects.filter(id=campaign.id).update(last_error="", updated_at=timezone.now())
+        if campaign.status != "paused" and not is_stale(campaign):
+            return Response({"error": "La campaña no está pausada ni detenida."}, status=400)
+        resumed = WhatsAppCampaign.objects.filter(id=campaign.id, status__in=("paused", "sending")).update(
+            status="sending", last_error="", updated_at=timezone.now(),
+        )
+        if not resumed:
+            return Response({"error": "No se pudo reanudar la campaña."}, status=409)
         dispatch_campaign(campaign.id)
         campaign.refresh_from_db()
         return Response(WhatsAppCampaignSerializer(campaign, context={"request": request}).data)
+
+    @action(detail=True, methods=["post"])
+    def test(self, request, pk=None):
+        """Send the campaign to one number (yours) to check it before the real send."""
+        from .whatsapp_campaigns import send_test_message, validate_campaign
+        campaign = self.get_object()
+        error = validate_campaign(campaign)
+        if error:
+            return Response({"error": error}, status=400)
+        phone = (request.data.get("phone") or "").strip()
+        if not phone:
+            return Response({"error": "Indica el número de WhatsApp de prueba."}, status=400)
+        _, error = send_test_message(campaign, phone)
+        if error:
+            return Response({"error": f"Meta rechazó el envío de prueba: {error}"}, status=400)
+        return Response({"ok": True})
+
+    @action(detail=False, methods=["get"], url_path="number-health")
+    def number_health(self, request):
+        """Quality rating (GREEN/YELLOW/RED) and daily messaging tier of the WhatsApp number."""
+        from .whatsapp_campaigns import number_health
+        return Response(number_health(get_current_organization()))
 
     @action(detail=True, methods=["get"])
     def results(self, request, pk=None):

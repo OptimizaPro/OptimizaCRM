@@ -12,11 +12,12 @@ import { useAuthStore } from "@/store/auth";
 import {
   crmApi, whatsappTemplatesApi,
   type WhatsAppCampaign, type WACampaignStatus, type WAParamSpec, type WhatsAppTemplate,
-  type TemplateComponent, type WACampaignAudience,
+  type TemplateComponent, type WACampaignAudience, type WANumberHealth,
 } from "@/lib/api";
 import {
   Plus, X, Loader2, Pencil, Trash2, Send, Eye, MessageCircle, Users, CheckCheck,
   AlertCircle, Clock, Search, ShieldCheck, RotateCw, ListChecks, ExternalLink, FileText,
+  FlaskConical, PauseCircle, Gauge,
 } from "lucide-react";
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
@@ -25,6 +26,7 @@ const STATUS_CONFIG: Record<WACampaignStatus, { label: string; variant: "default
   draft:     { label: "Borrador",   variant: "secondary" },
   scheduled: { label: "Programada", variant: "default" },
   sending:   { label: "Enviando",   variant: "warning" },
+  paused:    { label: "Pausada",    variant: "destructive" },
   sent:      { label: "Enviada",    variant: "success" },
   failed:    { label: "Fallida",    variant: "destructive" },
 };
@@ -155,6 +157,44 @@ function AudienceBreakdown({ audience, compact = false }: { audience?: WACampaig
   );
 }
 
+// ─── Number quality (Meta) ────────────────────────────────────────────────────
+
+const QUALITY: Record<string, { label: string; cls: string; hint: string }> = {
+  GREEN:   { label: "Alta",  cls: "bg-green-950/50 text-green-400 border-green-900/60",
+             hint: "Tu número tiene buena reputación." },
+  YELLOW:  { label: "Media", cls: "bg-yellow-950/50 text-yellow-400 border-yellow-900/60",
+             hint: "Meta detectó señales negativas (bloqueos o reportes). Reduce la frecuencia y envía solo a clientes interesados." },
+  RED:     { label: "Baja",  cls: "bg-red-950/50 text-red-400 border-red-900/60",
+             hint: "Riesgo alto de restricción. No envíes campañas hasta que la calidad mejore." },
+  UNKNOWN: { label: "Sin datos", cls: "bg-slate-900 text-slate-400 border-slate-700",
+             hint: "Meta aún no tiene datos suficientes de calidad para este número." },
+};
+
+function useNumberHealth() {
+  const { tokens, organization } = useAuthStore();
+  return useQuery({
+    queryKey: ["wa-number-health", organization?.id],
+    queryFn: () => crmApi.getWANumberHealth(tokens!.access, organization!.id),
+    enabled: !!tokens && !!organization,
+    staleTime: 5 * 60_000,
+  });
+}
+
+function NumberHealthBadge({ health }: { health?: WANumberHealth }) {
+  if (!health?.available) return null;
+  const q = QUALITY[health.quality_rating ?? "UNKNOWN"] ?? QUALITY.UNKNOWN;
+  return (
+    <div className={`mb-6 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border px-4 py-2.5 text-xs ${q.cls}`}>
+      <span className="flex items-center gap-1.5 font-medium"><Gauge className="h-4 w-4" /> Calidad del número: {q.label}</span>
+      <span className="text-slate-400">{health.verified_name} · {health.display_phone}</span>
+      <span className="text-slate-400">
+        Límite diario: {health.daily_limit ? `${health.daily_limit.toLocaleString("es-GT")} contactos nuevos / 24 h` : "sin límite publicado"}
+      </span>
+      <span className="w-full text-[11px] opacity-80">{q.hint}</span>
+    </div>
+  );
+}
+
 // ─── Readiness notice ─────────────────────────────────────────────────────────
 
 function ReadinessNotice() {
@@ -226,13 +266,14 @@ function ReadinessNotice() {
 // ─── Campaign Card ────────────────────────────────────────────────────────────
 
 function CampaignCard({
-  campaign, onEdit, onDelete, onPreview, onSend, onResume, onResults, isResuming,
+  campaign, onEdit, onDelete, onPreview, onSend, onTest, onResume, onResults, isResuming,
 }: {
   campaign: WhatsAppCampaign;
   onEdit: () => void;
   onDelete: () => void;
   onPreview: () => void;
   onSend: () => void;
+  onTest: () => void;
   onResume: () => void;
   onResults: () => void;
   isResuming: boolean;
@@ -296,7 +337,10 @@ function CampaignCard({
         )}
 
         {campaign.last_error && (
-          <p className="mb-3 rounded border border-red-900/50 bg-red-950/20 px-2 py-1.5 text-xs text-red-400">{campaign.last_error}</p>
+          <p className="mb-3 flex gap-1.5 rounded border border-red-900/50 bg-red-950/20 px-2 py-1.5 text-xs text-red-400">
+            {campaign.status === "paused" && <PauseCircle className="mt-px h-3.5 w-3.5 flex-shrink-0" />}
+            <span>{campaign.last_error}</span>
+          </p>
         )}
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -310,13 +354,17 @@ function CampaignCard({
                 onClick={onEdit}>
                 <Pencil className="h-3 w-3" /> Editar
               </Button>
+              <Button size="sm" variant="outline" className="h-7 gap-1.5 border-slate-700 text-xs text-slate-400 hover:text-sky-400"
+                disabled={!campaign.template_detail} onClick={onTest}>
+                <FlaskConical className="h-3 w-3" /> Prueba
+              </Button>
               <Button size="sm" className="h-7 gap-1.5 bg-green-700 text-xs text-white hover:bg-green-600"
                 disabled={!campaign.template_detail} onClick={onSend}>
                 <Send className="h-3 w-3" /> Enviar
               </Button>
             </>
           )}
-          {campaign.can_resume && (
+          {(campaign.can_resume || campaign.status === "paused") && (
             <Button size="sm" className="h-7 gap-1.5 bg-amber-700 text-xs text-white hover:bg-amber-600"
               disabled={isResuming} onClick={onResume}>
               {isResuming ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />} Reanudar envío
@@ -525,6 +573,9 @@ function SendDialog({ campaign, onClose, onSent }: { campaign: WhatsAppCampaign;
     onSuccess: onSent,
   });
   const eligible = audience?.eligible ?? 0;
+  const { data: health } = useNumberHealth();
+  const quality = health?.available ? health.quality_rating : undefined;
+  const overLimit = !!health?.daily_limit && eligible > health.daily_limit;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -538,8 +589,24 @@ function SendDialog({ campaign, onClose, onSent }: { campaign: WhatsAppCampaign;
           «{campaign.name}» con la plantilla <span className="font-mono">{campaign.template_detail?.name}</span>.
         </p>
         <AudienceBreakdown audience={audience} compact />
+        {quality === "RED" && (
+          <p className="mt-3 rounded border border-red-900/50 bg-red-950/20 px-2 py-1.5 text-xs text-red-400">
+            La calidad de tu número es BAJA. Enviar ahora puede provocar que Meta lo restrinja. Recomendamos esperar.
+          </p>
+        )}
+        {quality === "YELLOW" && (
+          <p className="mt-3 rounded border border-yellow-900/50 bg-yellow-950/20 px-2 py-1.5 text-xs text-yellow-400">
+            La calidad de tu número es MEDIA. Considera un segmento más pequeño y con más interés.
+          </p>
+        )}
+        {overLimit && (
+          <p className="mt-3 rounded border border-yellow-900/50 bg-yellow-950/20 px-2 py-1.5 text-xs text-yellow-400">
+            Tu límite actual de Meta es {health!.daily_limit!.toLocaleString("es-GT")} contactos nuevos cada 24 h; los que lo superen fallarán.
+          </p>
+        )}
         <p className="mt-3 text-xs text-slate-500">
           Meta cobra cada mensaje de plantilla según su categoría. El envío no se puede deshacer.
+          Si fallan demasiados mensajes, la campaña se pausará sola para proteger tu número.
         </p>
         {send.isError && <p className="mt-3 text-xs text-red-400">{(send.error as Error).message}</p>}
         <div className="mt-5 flex gap-2">
@@ -549,6 +616,45 @@ function SendDialog({ campaign, onClose, onSent }: { campaign: WhatsAppCampaign;
             {eligible > 0 ? `Enviar a ${eligible} cliente${eligible === 1 ? "" : "s"}` : "Nadie cumple los requisitos"}
           </Button>
           <Button variant="outline" className="border-slate-700 text-slate-300" onClick={onClose}>Cancelar</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Test send ────────────────────────────────────────────────────────────────
+
+const TEST_PHONE_KEY = "optimiza-wa-test-phone";
+
+function TestDialog({ campaign, onClose }: { campaign: WhatsAppCampaign; onClose: () => void }) {
+  const { tokens, organization } = useAuthStore();
+  const [phone, setPhone] = useState(() =>
+    typeof window === "undefined" ? "" : window.localStorage.getItem(TEST_PHONE_KEY) ?? "");
+  const test = useMutation({
+    mutationFn: () => crmApi.testWACampaign(tokens!.access, organization!.id, campaign.id, phone),
+    onSuccess: () => window.localStorage.setItem(TEST_PHONE_KEY, phone),
+  });
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+      <div className="relative w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-950 p-6 shadow-2xl">
+        <div className="mb-4 flex items-center justify-between">
+          <h3 className="flex items-center gap-2 font-bold text-slate-100"><FlaskConical className="h-4 w-4 text-sky-400" /> Envío de prueba</h3>
+          <button onClick={onClose} className="text-slate-500 hover:text-slate-300" aria-label="Cerrar"><X className="h-5 w-5" /></button>
+        </div>
+        <p className="mb-3 text-xs text-slate-400">
+          Envía «{campaign.name}» solo a tu número para ver cómo llega. No cuenta para la campaña ni para el límite de frecuencia.
+        </p>
+        <label className="mb-1 block text-xs font-medium text-slate-400">Tu número de WhatsApp</label>
+        <Input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+502 5555 0000" />
+        {test.isSuccess && <p className="mt-3 text-xs text-green-400">Enviado. Revisa tu WhatsApp en unos segundos.</p>}
+        {test.isError && <p className="mt-3 text-xs text-red-400">{(test.error as Error).message}</p>}
+        <div className="mt-5 flex gap-2">
+          <Button className="gap-1.5 bg-sky-700 text-white hover:bg-sky-600" disabled={!phone.trim() || test.isPending}
+            onClick={() => test.mutate()}>
+            {test.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />} Enviar prueba
+          </Button>
+          <Button variant="outline" className="border-slate-700 text-slate-300" onClick={onClose}>Cerrar</Button>
         </div>
       </div>
     </div>
@@ -646,6 +752,8 @@ export default function WhatsAppCampaignsPage() {
   const [editing, setEditing]     = useState<WhatsAppCampaign | null>(null);
   const [sending, setSending]     = useState<WhatsAppCampaign | null>(null);
   const [results, setResults]     = useState<WhatsAppCampaign | null>(null);
+  const [testing, setTesting]     = useState<WhatsAppCampaign | null>(null);
+  const { data: health } = useNumberHealth();
   const [preview, setPreview]     = useState<{ rendered: string; recipient: { name: string; phone: string; segment: string } | null } | null>(null);
 
   const { data, isLoading } = useQuery({
@@ -710,6 +818,7 @@ export default function WhatsAppCampaignsPage() {
       <div className="flex-1 overflow-y-auto p-4 sm:p-6">
 
         <ReadinessNotice />
+        <NumberHealthBadge health={health} />
 
         <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
           {[
@@ -772,6 +881,7 @@ export default function WhatsAppCampaignsPage() {
                 onDelete={() => deleteMutation.mutate(c.id)}
                 onPreview={() => previewMutation.mutate(c.id)}
                 onSend={() => setSending(c)}
+                onTest={() => setTesting(c)}
                 onResume={() => resumeMutation.mutate(c.id)}
                 onResults={() => setResults(c)}
                 isResuming={resumeMutation.isPending && resumeMutation.variables === c.id}
@@ -797,6 +907,8 @@ export default function WhatsAppCampaignsPage() {
       )}
 
       {results && <ResultsModal campaign={results} onClose={() => setResults(null)} />}
+
+      {testing && <TestDialog campaign={testing} onClose={() => setTesting(null)} />}
 
       {preview && (
         <PreviewModal rendered={preview.rendered} recipient={preview.recipient} onClose={() => setPreview(null)} />

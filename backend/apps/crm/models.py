@@ -262,6 +262,7 @@ class WhatsAppCampaign(TenantModel):
         ("draft",      "Borrador"),
         ("scheduled",  "Programada"),
         ("sending",    "Enviando"),
+        ("paused",     "Pausada"),
         ("sent",       "Enviada"),
         ("failed",     "Fallida"),
     ]

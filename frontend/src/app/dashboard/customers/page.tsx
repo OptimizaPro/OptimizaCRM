@@ -1138,7 +1138,7 @@ export default function CustomersPage() {
     mutationFn: (file: File) => csvApi.importCustomers(tokens!.access, organization!.id, file),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["customers"] });
-      setImportResult(`${res.imported} clientes importados correctamente.`);
+      setImportResult(`${res.imported} clientes importados correctamente${res.whatsapp_consent ? ` · ${res.whatsapp_consent} con consentimiento de WhatsApp` : ""}.`);
       setImportFile(null);
     },
     onError: (err: Error) => setImportResult(`Error: ${err.message}`),
@@ -1537,6 +1537,7 @@ export default function CustomersPage() {
                 <div>
                   <p className="text-sm font-semibold text-slate-200">Importar clientes desde CSV</p>
                   <p className="text-xs text-slate-500 mt-0.5">Columnas: name, email, phone, company, status</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Opcionales: <span className="font-mono">whatsapp_opt_in</span> (si/no) y <span className="font-mono">whatsapp_opt_in_date</span> (AAAA-MM-DD). Marca «si» solo si tienes el consentimiento expreso del contacto.</p>
                 </div>
                 <button onClick={() => { setShowImport(false); setImportResult(null); setImportFile(null); }} className="text-slate-500 hover:text-slate-300">
                   <X className="h-4 w-4" />

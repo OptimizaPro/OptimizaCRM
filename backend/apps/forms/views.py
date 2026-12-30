@@ -179,12 +179,17 @@ def form_public_submit(request):
     # Build Lead kwargs from field definitions
     lead_kwargs   = {"source": "web", "status": "new", "score": 0}
     custom_fields = {}
+    wa_consent    = None  # (accepted?, label shown to the visitor)
 
     for field_def in form.fields:
         key        = field_def.get("key", "")
         lead_field = field_def.get("lead_field")
         value      = submitted.get(key, "").strip() if isinstance(submitted.get(key), str) else submitted.get(key, "")
 
+        if lead_field == "whatsapp_opt_in":
+            from apps.crm.whatsapp_campaigns import is_truthy
+            wa_consent = (is_truthy(value), field_def.get("label", ""))
+            continue
         if lead_field and lead_field in LEAD_DIRECT_FIELDS:
             lead_kwargs[lead_field] = value
         else:
@@ -211,6 +216,11 @@ def form_public_submit(request):
         )
     else:
         lead = Lead.objects.create(organization=org, **lead_kwargs)
+
+    # WhatsApp marketing consent checkbox (never revokes an existing opt-in)
+    if wa_consent and wa_consent[0]:
+        from apps.crm.whatsapp_campaigns import record_opt_in
+        record_opt_in(lead, "web_form", consent_text=wa_consent[1], ip=_get_client_ip(request) or "")
 
     # Create submission record
     submission = FormSubmission.objects.create(

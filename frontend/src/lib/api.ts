@@ -330,7 +330,7 @@ export interface IncentiveProgram {
   updated_at: string;
 }
 
-export type WACampaignStatus = "draft" | "scheduled" | "sending" | "sent" | "failed";
+export type WACampaignStatus = "draft" | "scheduled" | "sending" | "paused" | "sent" | "failed";
 
 /** How a template variable {{n}} is filled for each customer. */
 export interface WAParamSpec {
@@ -374,6 +374,17 @@ export interface WACampaignReadiness {
   approved_templates: number;
   pending_templates: number;
   customers_with_consent: number;
+}
+
+export interface WANumberHealth {
+  available: boolean;
+  error?: string;
+  display_phone?: string;
+  verified_name?: string;
+  quality_rating?: "GREEN" | "YELLOW" | "RED" | "UNKNOWN";
+  messaging_tier?: string;
+  daily_limit?: number | null;
+  status?: string;
 }
 
 export interface WACampaignResult {
@@ -801,6 +812,12 @@ export const crmApi = {
 
   getWACampaignReadiness: (token: string, orgId: string) =>
     api.get<WACampaignReadiness>("/wa-campaigns/readiness/", { token, orgId }),
+
+  testWACampaign: (token: string, orgId: string, id: string, phone: string) =>
+    api.post<{ ok: boolean }>(`/wa-campaigns/${id}/test/`, { phone }, { token, orgId }),
+
+  getWANumberHealth: (token: string, orgId: string) =>
+    api.get<WANumberHealth>("/wa-campaigns/number-health/", { token, orgId }),
 
   getWACampaignResults: (token: string, orgId: string, id: string) =>
     api.get<WACampaignResult[]>(`/wa-campaigns/${id}/results/`, { token, orgId }),
@@ -1477,14 +1494,14 @@ export const organizationApi = {
 export const csvApi = {
   importLeads: (token: string, orgId: string, file: File) => {
     const fd = new FormData(); fd.append("file", file);
-    return api.upload<{ imported: number }>("/leads/import/", fd, { token, orgId });
+    return api.upload<{ imported: number; whatsapp_consent?: number }>("/leads/import/", fd, { token, orgId });
   },
   exportLeads: (token: string, orgId: string) =>
     api.download("/leads/export/", "leads.csv", { token, orgId }),
 
   importCustomers: (token: string, orgId: string, file: File) => {
     const fd = new FormData(); fd.append("file", file);
-    return api.upload<{ imported: number }>("/customers/import/", fd, { token, orgId });
+    return api.upload<{ imported: number; whatsapp_consent?: number }>("/customers/import/", fd, { token, orgId });
   },
   exportCustomers: (token: string, orgId: string) =>
     api.download("/customers/export/", "customers.csv", { token, orgId }),

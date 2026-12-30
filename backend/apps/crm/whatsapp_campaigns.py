@@ -27,6 +27,22 @@ logger = logging.getLogger(__name__)
 FREQUENCY_CAP_DAYS = 7
 SEND_INTERVAL_SECONDS = 0.2          # ~5 msg/s, well under Meta's throughput limits
 STALE_SENDING_MINUTES = 3            # a "sending" campaign without progress for this long can be resumed
+# Quality guard: pause automatically before Meta degrades the number
+PAUSE_MIN_PROCESSED   = 10      # evaluate the failure rate after this many sends
+PAUSE_FAILURE_RATE    = 0.20    # pause above 20 % failures
+PAUSE_ECOSYSTEM_LIMIT = 3       # 131049 = "not delivered to maintain healthy ecosystem engagement"
+# Errors that will make every following message fail too → pause immediately
+FATAL_ERROR_CODES = {
+    "190",     # invalid / expired access token
+    "131031",  # business account locked
+    "131042",  # payment issue on the WhatsApp Business Account
+    "131048",  # spam rate limit hit
+    "130429",  # throughput rate limit hit
+    "132001",  # template does not exist / not approved in this language
+    "132015",  # template paused for low quality
+    "132016",  # template disabled
+    "368",     # temporarily blocked for policy violations
+}
 DEFAULT_COUNTRY_CODE = "502"         # Guatemala — used for numbers saved without country code
 LOCAL_NUMBER_LENGTH = 8
 
@@ -285,7 +301,7 @@ def run_campaign(campaign_id) -> None:
 
         audience = compute_audience(org, campaign.target_segment, campaign=campaign)
         for customer, phone in audience["eligible"]:
-            # Re-check in case it was cancelled/deleted meanwhile
+            # Stop if paused (quality guard / webhook) or deleted meanwhile
             if not WhatsAppCampaign.objects.filter(id=campaign.id, status="sending").exists():
                 return
             values = build_parameters(campaign, customer)
@@ -300,6 +316,8 @@ def run_campaign(campaign_id) -> None:
                 },
             )
             _refresh_counts(campaign)  # also bumps updated_at → progress heartbeat
+            if pause_if_unhealthy(campaign.id, last_error=error):
+                return
             time.sleep(SEND_INTERVAL_SECONDS)
 
         _refresh_counts(campaign)
@@ -326,6 +344,102 @@ def _refresh_counts(campaign) -> None:
         failed_count=rec.filter(status="failed").count(),
         updated_at=timezone.now(),
     )
+
+
+def _error_code(error: str) -> str:
+    m = re.match(r"\[(\d+)\]", error or "")
+    return m.group(1) if m else ""
+
+
+def pause_if_unhealthy(campaign_id, last_error: str = "") -> bool:
+    """
+    Pause a sending campaign when failures suggest Meta is about to (or did)
+    penalise the number. Returns True if the campaign is now paused.
+    Called by the sender after every message and by the delivery-status webhook.
+    """
+    from .models import WhatsAppCampaign, WhatsAppCampaignRecipient
+
+    reason = ""
+    code = _error_code(last_error)
+    if code in FATAL_ERROR_CODES:
+        reason = f"Meta devolvió un error que afectaría a todos los envíos: {last_error}"
+    else:
+        rec = WhatsAppCampaignRecipient.objects.filter(campaign_id=campaign_id)
+        processed = rec.count()
+        failed = rec.filter(status="failed").count()
+        ecosystem = rec.filter(status="failed", error__startswith="[131049]").count()
+        if ecosystem >= PAUSE_ECOSYSTEM_LIMIT:
+            reason = (f"Meta no entregó {ecosystem} mensajes «para mantener un ecosistema saludable» (131049): "
+                      "los destinatarios no están interactuando. Revisa la plantilla y el segmento antes de seguir.")
+        elif processed >= PAUSE_MIN_PROCESSED and failed / processed > PAUSE_FAILURE_RATE:
+            reason = (f"Fallaron {failed} de {processed} envíos ({failed * 100 // processed} %). "
+                      "Se pausó para proteger la calidad del número.")
+    if not reason:
+        return False
+    paused = WhatsAppCampaign.objects.filter(id=campaign_id, status="sending").update(
+        status="paused", last_error=reason, updated_at=timezone.now(),
+    )
+    if paused:
+        logger.warning("WhatsApp campaign %s auto-paused: %s", campaign_id, reason)
+    return True
+
+
+def send_test_message(campaign, phone: str):
+    """Send the campaign template to one number (not counted, no consent check). Returns (wa_id, error)."""
+    from apps.integrations.models import Integration
+    from .models import Customer
+
+    org = campaign.organization
+    integration = Integration.objects.filter(organization=org, channel_type="whatsapp", status="connected").first()
+    if not integration:
+        return "", "No hay integración de WhatsApp conectada."
+    to = normalize_phone(org, phone)
+    if not to:
+        return "", "Número de teléfono no válido."
+    qs = Customer.objects.filter(organization=org)
+    if campaign.target_segment != "all":
+        qs = qs.filter(segment=campaign.target_segment)
+    sample = qs.first() or Customer(name="", company="", segment="basic")
+    return send_template_message(integration, to, campaign.template, build_parameters(campaign, sample))
+
+
+def number_health(org) -> dict:
+    """Quality rating and messaging tier of the business number, straight from Meta."""
+    from apps.integrations.models import Integration
+    from apps.integrations.views import META_GRAPH_BASE
+
+    integration = Integration.objects.filter(organization=org, channel_type="whatsapp", status="connected").first()
+    if not integration:
+        return {"available": False, "error": "WhatsApp no está conectado."}
+    pnid  = integration.config.get("phone_number_id", "").strip()
+    token = integration.config.get("access_token", "").strip()
+    if not pnid or not token:
+        return {"available": False, "error": "Integración sin phone_number_id o access_token."}
+    url = (f"{META_GRAPH_BASE}/{pnid}?fields=display_phone_number,verified_name,quality_rating,"
+           "messaging_limit_tier,status,name_status")
+    try:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": "OptimizaCRM/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error", {}).get("message", str(e))
+        except Exception:
+            msg = str(e)
+        return {"available": False, "error": msg}
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+    tiers = {"TIER_50": 50, "TIER_250": 250, "TIER_1K": 1000, "TIER_10K": 10000, "TIER_100K": 100000}
+    tier = data.get("messaging_limit_tier") or ""
+    return {
+        "available":       True,
+        "display_phone":   data.get("display_phone_number", ""),
+        "verified_name":   data.get("verified_name", ""),
+        "quality_rating":  (data.get("quality_rating") or "UNKNOWN").upper(),  # GREEN | YELLOW | RED | UNKNOWN
+        "messaging_tier":  tier,
+        "daily_limit":     tiers.get(tier),  # None = unlimited / unknown
+        "status":          data.get("status", ""),
+    }
 
 
 def dispatch_campaign(campaign_id) -> None:
@@ -380,3 +494,29 @@ def apply_whatsapp_opt_out(org, wa_id: str) -> int:
         if ids:
             changed += model.objects.filter(id__in=ids).update(whatsapp_opt_in=False, whatsapp_opt_out_at=now)
     return changed
+
+
+# ─── Opt-in from public channels ─────────────────────────────────────────────
+
+def is_truthy(value) -> bool:
+    return value is True or str(value).strip().lower() in ("true", "1", "on", "yes", "si", "sí")
+
+
+def record_opt_in(record, source: str, consent_text: str = "", ip: str = "") -> None:
+    """
+    Register a WhatsApp opt-in captured from a public form/widget, keeping the
+    proof (exact text accepted, IP, timestamp) in custom_fields. Never revokes.
+    Requires a phone number — consent without a number is meaningless.
+    """
+    if not (record.phone or "").strip() or record.whatsapp_opt_in:
+        return
+    record.set_whatsapp_opt_in(True, source)
+    proof = dict(record.custom_fields or {})
+    proof["whatsapp_consent"] = {
+        "text":   consent_text[:500],
+        "ip":     ip,
+        "at":     timezone.now().isoformat(),
+        "source": source,
+    }
+    record.custom_fields = proof
+    record.save(update_fields=record.WHATSAPP_CONSENT_FIELDS + ["custom_fields", "updated_at"])

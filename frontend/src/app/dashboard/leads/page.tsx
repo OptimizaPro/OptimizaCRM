@@ -804,7 +804,7 @@ export default function LeadsPage() {
     mutationFn: (file: File) => csvApi.importLeads(tokens!.access, organization!.id, file),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["leads"] });
-      setImportResult(`${res.imported} leads importados correctamente.`);
+      setImportResult(`${res.imported} leads importados correctamente${res.whatsapp_consent ? ` · ${res.whatsapp_consent} con consentimiento de WhatsApp` : ""}.`);
       setImportFile(null);
     },
     onError: (err: Error) => setImportResult(`Error: ${err.message}`),
@@ -987,6 +987,7 @@ export default function LeadsPage() {
                 <div>
                   <p className="text-sm font-semibold text-slate-200">Importar leads desde CSV</p>
                   <p className="text-xs text-slate-500 mt-0.5">Columnas: first_name, last_name, email, phone, company, source, status</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Opcionales: <span className="font-mono">whatsapp_opt_in</span> (si/no) y <span className="font-mono">whatsapp_opt_in_date</span> (AAAA-MM-DD). Marca «si» solo si tienes el consentimiento expreso del contacto.</p>
                 </div>
                 <button onClick={() => { setShowImport(false); setImportResult(null); setImportFile(null); }} className="text-slate-500 hover:text-slate-300">
                   <X className="h-4 w-4" />

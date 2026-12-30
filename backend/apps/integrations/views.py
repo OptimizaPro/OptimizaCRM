@@ -508,12 +508,15 @@ def _handle_message_statuses(statuses):
         for r in rows:
             touched.add(r.campaign_id)
         rows.update(status="failed", error=(f"[{code}] {detail}" if code else detail)[:1000])
+    from apps.crm.whatsapp_campaigns import pause_if_unhealthy
     for campaign_id in touched:
         rec = WhatsAppCampaignRecipient.objects.filter(campaign_id=campaign_id)
         WhatsAppCampaign.objects.filter(id=campaign_id).update(
             sent_count=rec.filter(status="sent").count(),
             failed_count=rec.filter(status="failed").count(),
         )
+        # Async failures (e.g. 131049) can also trip the quality guard mid-send
+        pause_if_unhealthy(campaign_id)
 
 
 def _handle_template_status_update(waba_id: str, value: dict):
@@ -1260,7 +1263,7 @@ def widget_submit(request):
     # Create Lead
     from apps.crm.models import Lead
     parts = name.split(" ", 1)
-    Lead.objects.create(
+    lead = Lead.objects.create(
         organization = widget.organization,
         first_name   = parts[0],
         last_name    = parts[1] if len(parts) > 1 else "",
@@ -1271,6 +1274,15 @@ def widget_submit(request):
         status       = "new",
         notes        = notes,
     )
+
+    # WhatsApp marketing consent (unchecked by default in the widget)
+    from apps.crm.whatsapp_campaigns import is_truthy, record_opt_in
+    if is_truthy(body.get("whatsapp_opt_in")):
+        record_opt_in(
+            lead, "web_form",
+            consent_text=f"Acepto recibir mensajes de {widget.organization.name} por WhatsApp (widget web).",
+            ip=(request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip() or request.META.get("REMOTE_ADDR", "")),
+        )
 
     # Increment counter
     WebWidget.objects.filter(pk=widget.pk).update(
