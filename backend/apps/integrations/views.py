@@ -25,7 +25,7 @@ from rest_framework.response import Response
 
 from core.permissions import IsOrgAdmin, IsReadOnlyOrAbove
 from core.middleware import get_current_organization
-from .models import Integration, IntegrationLog, Message, WhatsAppTemplate
+from .models import Integration, IntegrationLog, Message, WhatsAppContactLink, WhatsAppTemplate
 from .serializers import IntegrationSerializer, IntegrationLogSerializer, MessageSerializer, WhatsAppTemplateSerializer
 
 
@@ -418,6 +418,81 @@ def _fetch_whatsapp_media(integration, media_id: str):
         return None, None, str(exc)
 
 
+# ─── WhatsApp ↔ CRM contact resolution ───────────────────────────────────────
+
+_PHONE_TAIL = 8  # local number length in Guatemala; used to match numbers saved without country code
+
+
+def _digits(value: str) -> str:
+    return "".join(ch for ch in (value or "") if ch.isdigit())
+
+
+def _crm_ref(kind: str, obj_id, name: str, phone: str) -> dict:
+    return {"kind": kind, "id": str(obj_id), "name": (name or "").strip(), "phone": phone or ""}
+
+
+def resolve_whatsapp_contacts(org, wa_ids):
+    """
+    Map each WhatsApp number to the CRM record it belongs to.
+
+    Priority: explicit WhatsAppContactLink > exact phone match > match on the
+    last 8 digits (numbers saved without country code or with formatting).
+    Customers win over Leads (further along the funnel). Returns
+    {wa_id: {"kind": "lead"|"customer", "id", "name", "phone"}} for matches only.
+    """
+    from apps.crm.models import Customer, Lead
+
+    wa_ids = {w for w in (_digits(w) for w in wa_ids) if w}
+    if not wa_ids:
+        return {}
+
+    result = {}
+
+    # 1) Explicit links
+    links = (
+        WhatsAppContactLink.objects.filter(organization=org, wa_id__in=wa_ids)
+        .select_related("lead", "customer")
+    )
+    for link in links:
+        if link.customer:
+            result[link.wa_id] = _crm_ref("customer", link.customer.id, link.customer.name, link.customer.phone)
+        elif link.lead:
+            result[link.wa_id] = _crm_ref("lead", link.lead.id, link.lead.full_name, link.lead.phone)
+
+    pending = wa_ids - result.keys()
+    if not pending:
+        return result
+
+    # 2) Phone matching — leads first, customers override them
+    exact, tail = {}, {}
+    leads = (
+        Lead.objects.filter(organization=org).exclude(phone="")
+        .order_by("updated_at").values("id", "first_name", "last_name", "phone")
+    )
+    customers = (
+        Customer.objects.filter(organization=org).exclude(phone="")
+        .order_by("updated_at").values("id", "name", "phone")
+    )
+    records = [
+        _crm_ref("lead", l["id"], f"{l['first_name']} {l['last_name']}", l["phone"]) for l in leads
+    ] + [
+        _crm_ref("customer", c["id"], c["name"], c["phone"]) for c in customers
+    ]
+    # Later entries overwrite earlier ones: most recently updated wins, customers over leads
+    for ref in records:
+        d = _digits(ref["phone"])
+        if len(d) < _PHONE_TAIL:
+            continue
+        exact[d] = ref
+        tail[d[-_PHONE_TAIL:]] = ref
+
+    for wa in pending:
+        ref = exact.get(wa) or (tail.get(wa[-_PHONE_TAIL:]) if len(wa) >= _PHONE_TAIL else None)
+        if ref:
+            result[wa] = ref
+    return result
+
+
 # ─── ViewSets ─────────────────────────────────────────────────────────────────
 
 class IntegrationViewSet(viewsets.ModelViewSet):
@@ -716,6 +791,55 @@ class MessageViewSet(viewsets.ModelViewSet):
         org = get_current_organization()
         Message.objects.filter(organization=org, is_read=False).update(is_read=True)
         return Response({"status": "ok"})
+
+    @action(detail=False, methods=["get"], url_path="whatsapp-contacts")
+    def whatsapp_contacts(self, request):
+        """CRM record (lead/customer) behind each WhatsApp number of the org."""
+        org = get_current_organization()
+        if not org:
+            return Response({})
+        wa_ids = (
+            Message.objects.filter(organization=org, integration__channel_type="whatsapp")
+            .order_by()  # drop default ordering, otherwise DISTINCT includes received_at
+            .values_list("metadata__wa_id", flat=True)
+            .distinct()
+        )
+        return Response(resolve_whatsapp_contacts(org, [w for w in wa_ids if w]))
+
+    @action(detail=False, methods=["post"], url_path="whatsapp-contacts/link")
+    def link_whatsapp_contact(self, request):
+        """
+        Link a WhatsApp number to an existing Lead or Customer.
+        If the record has no phone yet, the WhatsApp number is saved on it.
+        """
+        from apps.crm.models import Customer, Lead
+        from core.permissions import CanWriteCRM
+
+        if not CanWriteCRM().has_permission(request, self):
+            return Response({"error": "No tienes permiso para modificar el CRM."}, status=403)
+
+        org   = get_current_organization()
+        wa_id = _digits(request.data.get("wa_id", ""))
+        kind  = request.data.get("kind")
+        obj_id = request.data.get("id")
+        if not wa_id or kind not in ("lead", "customer") or not obj_id:
+            return Response({"error": "Se requieren wa_id, kind (lead|customer) e id."}, status=400)
+
+        model  = Lead if kind == "lead" else Customer
+        record = model.objects.filter(organization=org, id=obj_id).first()
+        if not record:
+            return Response({"error": "Registro no encontrado."}, status=404)
+
+        WhatsAppContactLink.objects.update_or_create(
+            organization=org, wa_id=wa_id,
+            defaults={"lead": record if kind == "lead" else None,
+                      "customer": record if kind == "customer" else None},
+        )
+        if not record.phone:
+            record.phone = f"+{wa_id}"
+            record.save(update_fields=["phone", "updated_at"])
+
+        return Response(resolve_whatsapp_contacts(org, [wa_id]).get(wa_id, {}))
 
     @action(detail=False, methods=["get"], url_path="unread-counts")
     def unread_counts(self, request):

@@ -1,19 +1,190 @@
 "use client";
 
-import { Fragment, useEffect, useRef, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Send, Phone, MoreVertical, Check, X, Sparkles, Loader2,
-  MessageCircle, UserPlus, Copy, Trash2,
+  MessageCircle, UserPlus, Copy, Trash2, Link2, Search, UserCheck, Users,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { crmApi, inboxApi, writingAssistantApi, type Message, type WritingAction } from "@/lib/api";
 import { useAuthStore } from "@/store/auth";
-import { dayLabel, isReplyWindowOpen, type WaConversation } from "@/lib/whatsapp-conversations";
+import {
+  buildConversations, contactKeyOf, crmRecordHref, dayLabel, isReplyWindowOpen, type WaConversation,
+} from "@/lib/whatsapp-conversations";
 import { WhatsAppMessageBody } from "@/components/dashboard/whatsapp-message-body";
 
-// Query key shared by every view that lists WhatsApp messages.
+// Query keys shared by every view that lists WhatsApp conversations.
 export const whatsappMessagesKey = (orgId: string) => ["whatsapp-messages", orgId] as const;
+export const whatsappContactsKey = (orgId: string) => ["whatsapp-contacts", orgId] as const;
+
+/**
+ * WhatsApp messages + CRM contact resolution, grouped into conversations.
+ * The CRM name (lead/customer) wins over the name the contact set in WhatsApp.
+ */
+export function useWhatsAppConversations() {
+  const { tokens, organization } = useAuthStore();
+  const token = tokens?.access ?? "";
+  const orgId = organization?.id ? String(organization.id) : "";
+  const enabled = !!token && !!orgId;
+
+  const messagesQuery = useQuery({
+    queryKey: whatsappMessagesKey(orgId),
+    queryFn: () => inboxApi.getWhatsAppMessages(token, orgId),
+    enabled,
+    refetchInterval: 10000, // poll every 10 s
+  });
+
+  // Re-resolve CRM names when a new number shows up via polling (the count is part of the key)
+  const numberCount = useMemo(
+    () => new Set((messagesQuery.data ?? []).map(contactKeyOf)).size,
+    [messagesQuery.data],
+  );
+  const contactsQuery = useQuery({
+    queryKey: [...whatsappContactsKey(orgId), numberCount],
+    queryFn: () => inboxApi.getWhatsAppContacts(token, orgId),
+    enabled: enabled && messagesQuery.isSuccess,
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
+  });
+
+  const conversations = useMemo(
+    () => buildConversations(messagesQuery.data ?? [], contactsQuery.data ?? {}),
+    [messagesQuery.data, contactsQuery.data],
+  );
+
+  return {
+    messages: messagesQuery.data,
+    conversations,
+    isLoading: messagesQuery.isLoading,
+  };
+}
+
+// ─── Link to existing Lead / Customer ─────────────────────────────────────────
+
+type CrmCandidate = { kind: "lead" | "customer"; id: string; name: string; detail: string };
+
+export function LinkContactModal({
+  conversation,
+  onClose,
+  onLinked,
+}: {
+  conversation: WaConversation;
+  onClose: () => void;
+  onLinked: () => void;
+}) {
+  const { tokens, organization } = useAuthStore();
+  const token = tokens?.access ?? "";
+  const orgId = organization?.id ? String(organization.id) : "";
+  const [term, setTerm] = useState(conversation.profile_name ?? "");
+  const [debounced, setDebounced] = useState(term);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(term.trim()), 300);
+    return () => clearTimeout(t);
+  }, [term]);
+
+  const { data: candidates = [], isFetching } = useQuery({
+    queryKey: ["crm-contact-search", orgId, debounced],
+    queryFn: async (): Promise<CrmCandidate[]> => {
+      const q = `search=${encodeURIComponent(debounced)}&page_size=8`;
+      const [leads, customers] = await Promise.all([
+        crmApi.getLeads(token, orgId, q),
+        crmApi.getCustomers(token, orgId, q),
+      ]);
+      return [
+        ...customers.results.map((c) => ({
+          kind: "customer" as const, id: c.id, name: c.name,
+          detail: [c.company, c.phone, c.email].filter(Boolean).join(" · "),
+        })),
+        ...leads.results.map((l) => ({
+          kind: "lead" as const, id: l.id, name: l.full_name || `${l.first_name} ${l.last_name ?? ""}`.trim(),
+          detail: [l.company, l.phone, l.email].filter(Boolean).join(" · "),
+        })),
+      ];
+    },
+    enabled: !!token && !!orgId && debounced.length >= 2,
+  });
+
+  const linkMutation = useMutation({
+    mutationFn: (c: CrmCandidate) => inboxApi.linkWhatsAppContact(token, orgId, conversation.id, c.kind, c.id),
+    onSuccess: onLinked,
+    onError: (e) => setError(e instanceof Error ? e.message : "No se pudo vincular"),
+  });
+
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
+      <div className="relative z-10 flex max-h-[80vh] w-full max-w-md flex-col rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-orange-500/20">
+              <Link2 className="h-4 w-4 text-orange-400" />
+            </div>
+            <div>
+              <h3 className="font-semibold text-slate-100">Vincular a lead o cliente</h3>
+              <p className="text-xs text-slate-500">{conversation.phone}{conversation.profile_name ? ` · ~${conversation.profile_name}` : ""}</p>
+            </div>
+          </div>
+          <button onClick={onClose} className="rounded-full p-1 text-slate-400 hover:bg-slate-800" aria-label="Cerrar">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="border-b border-slate-800 p-4">
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              autoFocus
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+              placeholder="Buscar por nombre, empresa, email o teléfono..."
+              className="w-full rounded-lg border border-slate-700 bg-slate-900 py-2.5 pl-9 pr-3 text-sm text-slate-200 placeholder-slate-500 focus:border-orange-500 focus:outline-none focus:ring-1 focus:ring-orange-500/30"
+            />
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2">
+          {debounced.length < 2 ? (
+            <p className="px-3 py-6 text-center text-xs text-slate-500">Escribe al menos 2 letras para buscar.</p>
+          ) : isFetching ? (
+            <div className="flex justify-center py-6"><Loader2 className="h-5 w-5 animate-spin text-slate-500" /></div>
+          ) : candidates.length === 0 ? (
+            <p className="px-3 py-6 text-center text-xs text-slate-500">Sin resultados. Puedes crear un lead nuevo desde el chat.</p>
+          ) : (
+            <ul className="space-y-1">
+              {candidates.map((c) => (
+                <li key={`${c.kind}:${c.id}`}>
+                  <button
+                    onClick={() => linkMutation.mutate(c)}
+                    disabled={linkMutation.isPending}
+                    className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-slate-900 disabled:opacity-50"
+                  >
+                    {c.kind === "customer"
+                      ? <UserCheck className="h-4 w-4 flex-shrink-0 text-green-400" />
+                      : <Users className="h-4 w-4 flex-shrink-0 text-orange-400" />}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-slate-100">{c.name}</p>
+                      {c.detail && <p className="truncate text-xs text-slate-500">{c.detail}</p>}
+                    </div>
+                    <span className={`flex-shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      c.kind === "customer" ? "bg-green-950/50 text-green-400" : "bg-orange-950/50 text-orange-400"
+                    }`}>
+                      {c.kind === "customer" ? "Cliente" : "Lead"}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        {error && <p className="border-t border-slate-800 px-5 py-2 text-xs text-red-400">{error}</p>}
+      </div>
+    </div>
+  );
+}
 
 // ─── Avatar ───────────────────────────────────────────────────────────────────
 
@@ -171,12 +342,15 @@ export function WhatsAppChat({
   const [showMenu, setShowMenu] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [showCreateLead, setShowCreateLead] = useState(false);
+  const [showLink, setShowLink] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const canReply = !!conv.last_inbound_id;
   const windowOpen = isReplyWindowOpen(conv);
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["whatsapp-messages"] });
   const refreshCounts = () => queryClient.invalidateQueries({ queryKey: ["unread-counts"] });
+  const refreshContacts = () => queryClient.invalidateQueries({ queryKey: ["whatsapp-contacts"] });
+  const showProfileName = !!conv.profile_name && conv.profile_name !== conv.contact_name;
 
   // Keep the view pinned to the latest message
   useEffect(() => {
@@ -265,8 +439,29 @@ export function WhatsAppChat({
       <div className="flex items-center gap-3 border-b border-slate-800 bg-slate-950 px-4 py-3">
         <WaAvatar initials={conv.avatar_initials} color={conv.avatar_color} />
         <div className="min-w-0 flex-1">
-          <p className="truncate font-semibold text-slate-100">{conv.contact_name}</p>
-          <div className="flex items-center gap-1.5 text-xs text-slate-500">
+          <div className="flex min-w-0 items-baseline gap-2">
+            {conv.crm ? (
+              <Link
+                href={crmRecordHref(conv.crm)}
+                title={`Abrir ficha del ${conv.crm.kind === "customer" ? "cliente" : "lead"}`}
+                className="truncate font-semibold text-slate-100 hover:text-orange-400 hover:underline"
+              >
+                {conv.contact_name}
+              </Link>
+            ) : (
+              <p className="truncate font-semibold text-slate-100">{conv.contact_name}</p>
+            )}
+            {conv.crm && (
+              <span className={`flex-shrink-0 rounded-full px-1.5 py-px text-[10px] font-medium ${
+                conv.crm.kind === "customer" ? "bg-green-950/50 text-green-400" : "bg-orange-950/50 text-orange-400"
+              }`}>
+                {conv.crm.kind === "customer" ? "Cliente" : "Lead"}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500">
+            {showProfileName && <span className="italic text-slate-400">~{conv.profile_name}</span>}
+            {showProfileName && <span className="text-slate-700">·</span>}
             <Phone className="h-3 w-3" />
             <span>{conv.phone}</span>
             <span className="text-slate-700">·</span>
@@ -285,9 +480,20 @@ export function WhatsAppChat({
           </button>
           {showMenu && (
             <div className="absolute right-0 top-9 z-30 w-56 rounded-xl border border-slate-700 bg-slate-900 py-1 shadow-xl">
-              <button onClick={() => { setShowCreateLead(true); setShowMenu(false); }} className={menuItem}>
-                <UserPlus className="h-4 w-4 text-orange-400" />
-                Crear Lead
+              {conv.crm ? (
+                <Link href={crmRecordHref(conv.crm)} className={menuItem}>
+                  {conv.crm.kind === "customer" ? <UserCheck className="h-4 w-4 text-green-400" /> : <Users className="h-4 w-4 text-orange-400" />}
+                  Ver ficha del {conv.crm.kind === "customer" ? "cliente" : "lead"}
+                </Link>
+              ) : (
+                <button onClick={() => { setShowCreateLead(true); setShowMenu(false); }} className={menuItem}>
+                  <UserPlus className="h-4 w-4 text-orange-400" />
+                  Crear Lead
+                </button>
+              )}
+              <button onClick={() => { setShowLink(true); setShowMenu(false); }} className={menuItem}>
+                <Link2 className="h-4 w-4 text-slate-400" />
+                {conv.crm ? "Vincular a otro registro" : "Vincular a existente"}
               </button>
               <button onClick={handleCopyPhone} className={menuItem}>
                 <Copy className="h-4 w-4 text-slate-400" />
@@ -318,6 +524,27 @@ export function WhatsAppChat({
           )}
         </div>
       </div>
+
+      {/* Not in CRM yet */}
+      {!conv.crm && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900/80 px-4 py-2 text-xs">
+          <span className="flex-1 text-slate-400">
+            Este número no está en tu CRM{conv.profile_name ? ". El nombre es el de su perfil de WhatsApp." : "."}
+          </span>
+          <button
+            onClick={() => setShowCreateLead(true)}
+            className="flex items-center gap-1 rounded-full border border-orange-500/40 px-2.5 py-1 font-medium text-orange-400 transition-colors hover:bg-orange-500/10"
+          >
+            <UserPlus className="h-3.5 w-3.5" /> Crear lead
+          </button>
+          <button
+            onClick={() => setShowLink(true)}
+            className="flex items-center gap-1 rounded-full border border-slate-700 px-2.5 py-1 font-medium text-slate-300 transition-colors hover:bg-slate-800"
+          >
+            <Link2 className="h-3.5 w-3.5" /> Vincular a existente
+          </button>
+        </div>
+      )}
 
       {/* Thread */}
       <div ref={scrollRef} className="flex-1 space-y-1.5 overflow-y-auto px-3 py-4 sm:px-6">
@@ -430,8 +657,17 @@ export function WhatsAppChat({
           onClose={() => setShowCreateLead(false)}
           onSuccess={(id) => {
             setShowCreateLead(false);
+            refreshContacts();
             onLeadCreated?.(id);
           }}
+        />
+      )}
+
+      {showLink && (
+        <LinkContactModal
+          conversation={conv}
+          onClose={() => setShowLink(false)}
+          onLinked={() => { setShowLink(false); refreshContacts(); }}
         />
       )}
     </div>

@@ -650,6 +650,9 @@ export const crmApi = {
   getLeads: (token: string, orgId: string, params?: string) =>
     api.get<PaginatedResponse<Lead>>(`/leads/${params ? `?${params}` : ""}`, { token, orgId }),
 
+  getLead: (token: string, orgId: string, id: string) =>
+    api.get<Lead>(`/leads/${id}/`, { token, orgId }),
+
   createLead: (token: string, orgId: string, data: Partial<Lead>) =>
     api.post<Lead>("/leads/", data, { token, orgId }),
 
@@ -1000,6 +1003,14 @@ export interface WhatsAppSharedContact {
   org?: string;
 }
 
+/** CRM record a WhatsApp number belongs to (resolved by the backend). */
+export interface WhatsAppCrmRef {
+  kind: "lead" | "customer";
+  id: string;
+  name: string;
+  phone: string;
+}
+
 export interface WhatsAppMessageMeta {
   wa_id?: string;
   sender_name?: string;
@@ -1089,6 +1100,12 @@ export const inboxApi = {
 
   bulkMarkRead: (token: string, orgId: string, ids: string[]) =>
     api.post<{ updated: number }>('/messages/bulk-read/', { ids }, { token, orgId }),
+
+  getWhatsAppContacts: (token: string, orgId: string) =>
+    api.get<Record<string, WhatsAppCrmRef>>('/messages/whatsapp-contacts/', { token, orgId }),
+
+  linkWhatsAppContact: (token: string, orgId: string, waId: string, kind: "lead" | "customer", id: string) =>
+    api.post<WhatsAppCrmRef>('/messages/whatsapp-contacts/link/', { wa_id: waId, kind, id }, { token, orgId }),
 
   getUnreadCounts: (token: string, orgId: string) =>
     api.get<{ email: number; whatsapp: number; total: number }>('/messages/unread-counts/', { token, orgId }),

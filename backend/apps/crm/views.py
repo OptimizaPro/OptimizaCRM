@@ -69,7 +69,7 @@ class LeadViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
     serializer_class = LeadSerializer
     permission_classes = [IsReadOnlyOrAbove]
     filterset_class  = LeadFilter
-    search_fields    = ["first_name", "last_name", "email", "company"]
+    search_fields    = ["first_name", "last_name", "email", "company", "phone"]
     ordering_fields  = ["created_at", "score", "status"]
 
     def get_permissions(self):
@@ -235,7 +235,7 @@ class CustomerViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
     queryset           = Customer.objects.all()
     serializer_class   = CustomerSerializer
     permission_classes = [IsReadOnlyOrAbove]
-    search_fields      = ["name", "email", "company"]
+    search_fields      = ["name", "email", "company", "phone"]
     filterset_fields   = ["status", "segment"]
     ordering_fields    = ["created_at", "lifetime_value", "churn_risk"]
 

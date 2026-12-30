@@ -311,3 +311,22 @@ class DriveDocument(TenantModel):
 
     def __str__(self):
         return f"{self.name} → {self.entity_type}:{self.entity_id}"
+
+
+class WhatsAppContactLink(TenantModel):
+    """
+    Explicit link between a WhatsApp number (wa_id, digits only) and a CRM
+    record. Used when the phone stored in the Lead/Customer does not match the
+    WhatsApp number, so the chat can still show the CRM name.
+    """
+    wa_id    = models.CharField(max_length=32)
+    lead     = models.ForeignKey("crm.Lead", on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+    customer = models.ForeignKey("crm.Customer", on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+
+    class Meta:
+        db_table        = "whatsapp_contact_links"
+        unique_together = [("organization", "wa_id")]
+
+    def __str__(self):
+        target = self.customer or self.lead
+        return f"+{self.wa_id} → {target}"

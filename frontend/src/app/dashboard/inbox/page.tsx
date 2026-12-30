@@ -9,8 +9,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useAuthStore } from "@/store/auth";
 import { inboxApi, integrationsApi, writingAssistantApi, type Message, type Integration, type WritingAction } from "@/lib/api";
 import { formatDate } from "@/lib/utils";
-import { buildConversations, type WaConversation } from "@/lib/whatsapp-conversations";
-import { WaAvatar, WhatsAppChat, whatsappMessagesKey } from "@/components/dashboard/whatsapp-chat";
+import type { WaConversation } from "@/lib/whatsapp-conversations";
+import { WaAvatar, WhatsAppChat, useWhatsAppConversations } from "@/components/dashboard/whatsapp-chat";
 import { FeatureGate } from "@/components/dashboard/feature-gate";
 import {
   RefreshCw, Mail, CheckCheck, Inbox, AlertCircle,
@@ -114,14 +114,8 @@ export default function InboxPage() {
   });
   const emails = useMemo(() => emailData?.results ?? [], [emailData]);
 
-  // ── WhatsApp messages: grouped into chat conversations ─────────────────────
-  const { data: waData, isLoading: waLoading } = useQuery({
-    queryKey: whatsappMessagesKey(orgId),
-    queryFn: () => inboxApi.getWhatsAppMessages(token, orgId),
-    enabled: !!token && !!orgId,
-    refetchInterval: 10000,
-  });
-  const conversations = useMemo(() => buildConversations(waData ?? []), [waData]);
+  // ── WhatsApp: conversations with CRM names (shared with /dashboard/whatsapp) ─
+  const { conversations, isLoading: waLoading } = useWhatsAppConversations();
 
   // ── Unified list ───────────────────────────────────────────────────────────
   const items: InboxItem[] = useMemo(() => {
@@ -705,7 +699,7 @@ export default function InboxPage() {
         <div className="fixed bottom-6 right-6 z-50 flex items-center gap-3 rounded-xl border border-green-700/50 bg-slate-900 px-4 py-3 shadow-xl">
           <CheckCircle2 className="h-5 w-5 flex-shrink-0 text-green-400" />
           <p className="text-sm font-semibold text-slate-100">Lead creado con éxito</p>
-          <Link href="/dashboard/leads" className="ml-2 rounded-lg bg-green-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-500">
+          <Link href={`/dashboard/leads?open=${leadCreatedId}`} className="ml-2 rounded-lg bg-green-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-500">
             Ver Lead
           </Link>
           <button onClick={() => setLeadCreatedId(null)} className="ml-1 text-slate-500 hover:text-slate-300" aria-label="Cerrar">

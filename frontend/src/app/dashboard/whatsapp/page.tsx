@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usePathname } from "next/navigation";
 import { DashboardHeader } from "@/components/layout/dashboard-sidebar";
 import { Button } from "@/components/ui/button";
@@ -9,15 +9,15 @@ import { Badge } from "@/components/ui/badge";
 import {
   Search, Send, Phone, X, Plus, Tag, Clock,
   MessageCircle, Loader2, WifiOff,
-  ExternalLink, UserPlus, CheckCircle2, ChevronRight,
+  ExternalLink, UserPlus, CheckCircle2, ChevronRight, Link2, UserCheck, Users,
 } from "lucide-react";
-import { inboxApi, integrationsApi } from "@/lib/api";
+import { integrationsApi } from "@/lib/api";
 import { useAuthStore } from "@/store/auth";
 import { FeatureGate } from "@/components/dashboard/feature-gate";
 import Link from "next/link";
-import { buildConversations } from "@/lib/whatsapp-conversations";
+import { crmRecordHref } from "@/lib/whatsapp-conversations";
 import {
-  CreateLeadModal, WaAvatar, WhatsAppChat, whatsappMessagesKey,
+  CreateLeadModal, LinkContactModal, WaAvatar, WhatsAppChat, useWhatsAppConversations,
 } from "@/components/dashboard/whatsapp-chat";
 
 // ─── Tab navigation ───────────────────────────────────────────────────────────
@@ -106,6 +106,9 @@ export default function WhatsAppPage() {
   const [newBody, setNewBody] = useState("");
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [showCreateLead, setShowCreateLead] = useState(false);
+  const [showLink, setShowLink] = useState(false);
+  const queryClient = useQueryClient();
+  const refreshContacts = () => queryClient.invalidateQueries({ queryKey: ["whatsapp-contacts"] });
   const [leadCreatedId, setLeadCreatedId] = useState<string | null>(null);
 
   const authReady = !!tokens && !!organization;
@@ -121,15 +124,8 @@ export default function WhatsAppPage() {
     (i: { channel_type: string; status: string }) => i.channel_type === "whatsapp" && i.status === "connected"
   ) ?? false;
 
-  // ── WhatsApp messages ────────────────────────────────────────────────────────
-  const { data: messagesData, isLoading: msgsLoading } = useQuery({
-    queryKey: whatsappMessagesKey(orgId),
-    queryFn: () => inboxApi.getWhatsAppMessages(tokens!.access, orgId),
-    enabled: authReady,
-    refetchInterval: 10000, // poll every 10 s
-  });
-
-  const conversations = useMemo(() => buildConversations(messagesData ?? []), [messagesData]);
+  // ── WhatsApp conversations (messages + CRM names) ────────────────────────────
+  const { messages: messagesData, conversations, isLoading: msgsLoading } = useWhatsAppConversations();
 
   // Default to the most recent conversation when nothing is selected
   const selected =
@@ -141,9 +137,11 @@ export default function WhatsAppPage() {
     setLeadCreatedId(null);
   };
 
+  const q = search.toLowerCase();
   const filtered = conversations.filter(
     (c) =>
-      c.contact_name.toLowerCase().includes(search.toLowerCase()) ||
+      c.contact_name.toLowerCase().includes(q) ||
+      (c.profile_name ?? "").toLowerCase().includes(q) ||
       c.phone.includes(search)
   );
 
@@ -270,6 +268,9 @@ export default function WhatsAppPage() {
                 <WaAvatar initials={selected.avatar_initials} color={selected.avatar_color} size="lg" />
                 <div className="text-center">
                   <p className="font-semibold text-slate-100">{selected.contact_name}</p>
+                  {selected.profile_name && selected.profile_name !== selected.contact_name && (
+                    <p className="text-xs italic text-slate-400">~{selected.profile_name}</p>
+                  )}
                   <p className="text-xs text-slate-500">{selected.phone}</p>
                 </div>
                 <Badge className="bg-green-950/40 text-xs text-green-400">WhatsApp</Badge>
@@ -277,23 +278,34 @@ export default function WhatsAppPage() {
 
               <div className="border-b border-slate-800 px-4 py-4">
                 <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Vinculación CRM</p>
-                {leadCreatedId ? (
+                {selected.crm ? (
                   <Link
-                    href="/dashboard/leads"
+                    href={crmRecordHref(selected.crm)}
                     className="flex w-full items-center gap-2 rounded-lg border border-green-700/50 bg-green-950/30 px-3 py-2 text-sm text-green-400 transition-colors hover:bg-green-950/50"
                   >
-                    <CheckCircle2 className="h-4 w-4 flex-shrink-0" />
-                    <span className="flex-1 truncate">Lead creado</span>
+                    {selected.crm.kind === "customer" ? <UserCheck className="h-4 w-4 flex-shrink-0" /> : <Users className="h-4 w-4 flex-shrink-0" />}
+                    <span className="flex-1 truncate">
+                      {selected.crm.kind === "customer" ? "Cliente" : "Lead"}: {selected.crm.name}
+                    </span>
                     <ChevronRight className="h-3.5 w-3.5" />
                   </Link>
                 ) : (
-                  <button
-                    onClick={() => setShowCreateLead(true)}
-                    className="flex w-full items-center gap-2 rounded-lg border border-dashed border-slate-700 px-3 py-2 text-sm text-slate-400 transition-colors hover:border-orange-400 hover:text-orange-500"
-                  >
-                    <UserPlus className="h-4 w-4" />
-                    Crear Lead desde este chat
-                  </button>
+                  <div className="space-y-2">
+                    <button
+                      onClick={() => setShowCreateLead(true)}
+                      className="flex w-full items-center gap-2 rounded-lg border border-dashed border-slate-700 px-3 py-2 text-sm text-slate-400 transition-colors hover:border-orange-400 hover:text-orange-500"
+                    >
+                      <UserPlus className="h-4 w-4" />
+                      Crear Lead desde este chat
+                    </button>
+                    <button
+                      onClick={() => setShowLink(true)}
+                      className="flex w-full items-center gap-2 rounded-lg border border-dashed border-slate-700 px-3 py-2 text-sm text-slate-400 transition-colors hover:border-slate-500 hover:text-slate-200"
+                    >
+                      <Link2 className="h-4 w-4" />
+                      Vincular a lead/cliente existente
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -409,7 +421,16 @@ export default function WhatsAppPage() {
           onSuccess={(id) => {
             setLeadCreatedId(id);
             setShowCreateLead(false);
+            refreshContacts();
           }}
+        />
+      )}
+
+      {showLink && selected && (
+        <LinkContactModal
+          conversation={selected}
+          onClose={() => setShowLink(false)}
+          onLinked={() => { setShowLink(false); refreshContacts(); }}
         />
       )}
 
@@ -422,7 +443,7 @@ export default function WhatsAppPage() {
             <p className="text-xs text-slate-400">Puedes verlo en la sección de Leads</p>
           </div>
           <Link
-            href="/dashboard/leads"
+            href={`/dashboard/leads?open=${leadCreatedId}`}
             className="ml-2 rounded-lg bg-green-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-500"
           >
             Ver Lead

@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { DataTable } from "@/components/ui/data-table";
 import { useAuthStore } from "@/store/auth";
+import { useOpenRecordFromUrl } from "@/lib/use-open-from-url";
 import { crmApi, aiApi, csvApi, outboundApi, voiceWidgetApi, settingsApi, type Lead, type MembershipDetail } from "@/lib/api";
 import { DriveDocumentsPanel } from "@/components/dashboard/drive-documents-panel";
 import {
@@ -736,6 +737,14 @@ export default function LeadsPage() {
   const [form, setForm]               = useState(EMPTY_FORM);
   const [scoreResults, setScoreResults] = useState<Record<string, ScoreResult>>({});
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
+
+  // /dashboard/leads?open=<id> (e.g. from a WhatsApp chat) opens the lead panel
+  useOpenRecordFromUrl(
+    "lead",
+    (id) => crmApi.getLead(tokens!.access, organization!.id, id),
+    setSelectedLead,
+    !!tokens && !!organization,
+  );
 
   const hasFilters = !!(search || statusFilter || sourceFilter);
   const clearFilters = () => { setSearch(""); setStatusFilter(""); setSourceFilter(""); };

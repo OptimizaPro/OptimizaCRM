@@ -1,4 +1,4 @@
-import type { Message, WhatsAppMessageMeta } from "@/lib/api";
+import type { Message, WhatsAppCrmRef, WhatsAppMessageMeta } from "@/lib/api";
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -16,7 +16,9 @@ export interface WaMessage {
 
 export interface WaConversation {
   id: string;             // wa_id (phone without +)
-  contact_name: string;
+  contact_name: string;   // CRM name if linked, else WhatsApp profile name, else phone
+  profile_name: string | null; // name the contact set in their own WhatsApp profile
+  crm: WhatsAppCrmRef | null;  // Lead/Customer this number belongs to
   phone: string;
   avatar_initials: string;
   avatar_color: string;
@@ -90,8 +92,14 @@ export function contactKeyOf(msg: Message): string {
   return raw.replace(/^\+/, "");
 }
 
-/** Groups WhatsApp messages by contact into chat conversations, most recent first. */
-export function buildConversations(messages: Message[]): WaConversation[] {
+/**
+ * Groups WhatsApp messages by contact into chat conversations, most recent first.
+ * `contacts` (wa_id → CRM record) makes the CRM name win over the WhatsApp profile name.
+ */
+export function buildConversations(
+  messages: Message[],
+  contacts: Record<string, WhatsAppCrmRef> = {},
+): WaConversation[] {
   const map = new Map<string, { msgs: Message[]; name: string | null }>();
 
   for (const msg of messages) {
@@ -116,13 +124,17 @@ export function buildConversations(messages: Message[]): WaConversation[] {
     const unreadMsgs = sorted.filter((m) => m.direction === "inbound" && !m.is_read);
     const lastInbound = [...sorted].reverse().find((m) => m.direction === "inbound");
     const phone = "+" + waId;
-    const displayName = name ?? phone;
+    const crm = contacts[waId] ?? null;
+    const crmName = crm?.name?.trim() || null;
+    const displayName = crmName ?? name ?? phone;
 
     convs.push({
       id: waId,
       contact_name: displayName,
+      profile_name: name,
+      crm,
       phone,
-      avatar_initials: initialsFor(name ?? waId.slice(-2)),
+      avatar_initials: initialsFor(crmName ?? name ?? waId.slice(-2)),
       avatar_color: colorFor(waId),
       last_message: last.body_text,
       last_direction: last.direction,
@@ -149,6 +161,13 @@ export function buildConversations(messages: Message[]): WaConversation[] {
 
   convs.sort((a, b) => new Date(b.last_at).getTime() - new Date(a.last_at).getTime());
   return convs;
+}
+
+/** Dashboard URL of the CRM record behind a conversation (opens its panel). */
+export function crmRecordHref(crm: WhatsAppCrmRef): string {
+  return crm.kind === "customer"
+    ? `/dashboard/customers?open=${crm.id}`
+    : `/dashboard/leads?open=${crm.id}`;
 }
 
 /** Meta only allows free-form replies within 24 h of the contact's last message. */

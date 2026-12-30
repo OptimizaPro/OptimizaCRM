@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { DataTable } from "@/components/ui/data-table";
 import { useAuthStore } from "@/store/auth";
+import { useOpenRecordFromUrl } from "@/lib/use-open-from-url";
 import { crmApi, aiApi, csvApi, organizationApi, type Customer, type ConsumptionRecord, type ConsumptionSummaryComparison } from "@/lib/api";
 import type { CustomerSegment } from "@/lib/api";
 import { DriveDocumentsPanel } from "@/components/dashboard/drive-documents-panel";
@@ -1057,6 +1058,14 @@ export default function CustomersPage() {
   const [importResult, setImportResult] = useState<string | null>(null);
   const [form, setForm]                 = useState(EMPTY_FORM);
   const [selected, setSelected]           = useState<Customer | null>(null);
+
+  // /dashboard/customers?open=<id> (e.g. from a WhatsApp chat) opens the customer panel
+  useOpenRecordFromUrl(
+    "customer",
+    (id) => crmApi.getCustomer(tokens!.access, organization!.id, id),
+    setSelected,
+    !!tokens && !!organization,
+  );
   const [search, setSearch]               = useState("");
   const [statusFilter, setStatusFilter]   = useState("");
   const [segmentFilter, setSegmentFilter] = useState("");
