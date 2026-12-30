@@ -16,6 +16,7 @@ import { writingAssistantApi, inboxApi, integrationsApi, crmApi, type WritingAct
 import { useAuthStore } from "@/store/auth";
 import { FeatureGate } from "@/components/dashboard/feature-gate";
 import Link from "next/link";
+import { WhatsAppMessageBody } from "@/components/dashboard/whatsapp-message-body";
 
 import { buildConversations, type WaConversation } from "@/lib/whatsapp-conversations";
 
@@ -552,7 +553,7 @@ export default function WhatsAppPage() {
                             : "rounded-tl-sm bg-slate-800 text-slate-100"
                         }`}
                       >
-                        <p className="text-sm leading-relaxed">{msg.body}</p>
+                        <WhatsAppMessageBody msg={msg} />
                         <div className={`mt-1 flex items-center justify-end gap-1 ${
                           msg.direction === "outbound" ? "text-white/70" : "text-slate-400"
                         }`}>

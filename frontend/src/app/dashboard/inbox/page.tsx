@@ -17,6 +17,7 @@ import {
   Reply, Send, X, Trash2, Sparkles, Loader2, MessageCircle, Phone, ExternalLink,
 } from "lucide-react";
 import Link from "next/link";
+import { WhatsAppMessageBody } from "@/components/dashboard/whatsapp-message-body";
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -221,9 +222,7 @@ function WhatsAppChat({
                       : `bg-slate-800 text-slate-100 ${grouped ? "" : "rounded-tl-sm"}`
                   }`}
                 >
-                  <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                    {msg.body || "(sin contenido)"}
-                  </p>
+                  <WhatsAppMessageBody msg={msg} />
                   <div className={`mt-0.5 flex items-center justify-end gap-1 ${outbound ? "text-white/70" : "text-slate-400"}`}>
                     <span className="text-[10px]">{msg.timestamp}</span>
                     {outbound && <Check className="h-3 w-3" />}

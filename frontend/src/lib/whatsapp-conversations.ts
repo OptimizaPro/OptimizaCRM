@@ -1,4 +1,4 @@
-import type { Message } from "@/lib/api";
+import type { Message, WhatsAppMessageMeta } from "@/lib/api";
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -10,6 +10,8 @@ export interface WaMessage {
   timestamp: string;      // formatted short time
   status?: "sent" | "delivered" | "read";
   raw_id: string;         // backend message id for reply
+  msg_type: string;       // text | image | audio | video | document | sticker | contacts | location | reaction | ...
+  meta: WhatsAppMessageMeta;
 }
 
 export interface WaConversation {
@@ -137,6 +139,8 @@ export function buildConversations(messages: Message[]): WaConversation[] {
         received_at: m.received_at,
         timestamp: formatClock(m.received_at),
         status: m.direction === "outbound" ? "sent" : undefined,
+        msg_type: m.metadata?.msg_type || "text",
+        meta: m.metadata ?? {},
       })),
       last_inbound_id: lastInbound?.id ?? null,
       last_inbound_at: lastInbound?.received_at ?? null,

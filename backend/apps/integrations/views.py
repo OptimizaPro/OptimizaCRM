@@ -278,6 +278,146 @@ def _send_whatsapp_message(integration, to_phone: str, body: str):
         return str(exc)
 
 
+# ─── WhatsApp inbound parsing & media ────────────────────────────────────────
+
+_WA_MEDIA_TYPES = ("image", "audio", "video", "document", "sticker")
+
+
+def _parse_whatsapp_message(msg: dict):
+    """
+    Turn a Meta webhook message into (body_text, extra_metadata).
+
+    body_text is a human-readable preview (used in lists, search and AI);
+    extra_metadata keeps the structured data the chat UI needs to render
+    media, contacts, locations, reactions, etc.
+    """
+    msg_type = msg.get("type", "")
+    extra: dict = {}
+
+    context = msg.get("context") or {}
+    if context.get("id"):
+        extra["reply_to"] = context["id"]
+
+    if msg_type == "text":
+        return msg.get("text", {}).get("body", ""), extra
+
+    if msg_type in _WA_MEDIA_TYPES:
+        data    = msg.get(msg_type, {}) or {}
+        caption = (data.get("caption") or "").strip()
+        media   = {
+            "id":        data.get("id", ""),
+            "mime_type": data.get("mime_type", ""),
+        }
+        if data.get("filename"):
+            media["filename"] = data["filename"]
+        if msg_type == "audio" and data.get("voice"):
+            media["voice"] = True
+        if msg_type == "sticker" and data.get("animated"):
+            media["animated"] = True
+        if caption:
+            media["caption"] = caption
+        extra["media"] = media
+
+        labels = {
+            "image":    "📷 Foto",
+            "audio":    "🎤 Nota de voz" if media.get("voice") else "🎵 Audio",
+            "video":    "🎬 Video",
+            "document": f"📄 {media.get('filename') or 'Documento'}",
+            "sticker":  "Sticker",
+        }
+        label = labels[msg_type]
+        return (f"{label}: {caption}" if caption else label), extra
+
+    if msg_type == "contacts":
+        contacts = []
+        for c in msg.get("contacts", []) or []:
+            name = c.get("name", {}) or {}
+            contacts.append({
+                "name":   name.get("formatted_name") or " ".join(
+                    filter(None, [name.get("first_name"), name.get("last_name")])
+                ) or "Contacto",
+                "phones": [
+                    {"phone": ph.get("phone", ""), "wa_id": ph.get("wa_id", ""), "type": ph.get("type", "")}
+                    for ph in (c.get("phones") or []) if ph.get("phone") or ph.get("wa_id")
+                ],
+                "emails": [e.get("email", "") for e in (c.get("emails") or []) if e.get("email")],
+                "org":    (c.get("org") or {}).get("company", ""),
+            })
+        extra["contacts"] = contacts
+        names = ", ".join(c["name"] for c in contacts) or "Contacto"
+        return f"👤 {names}", extra
+
+    if msg_type == "location":
+        loc = msg.get("location", {}) or {}
+        extra["location"] = {
+            "latitude":  loc.get("latitude"),
+            "longitude": loc.get("longitude"),
+            "name":      loc.get("name", ""),
+            "address":   loc.get("address", ""),
+            "url":       loc.get("url", ""),
+        }
+        label = loc.get("name") or loc.get("address") or f"{loc.get('latitude', '')}, {loc.get('longitude', '')}"
+        return f"📍 {label}", extra
+
+    if msg_type == "reaction":
+        reaction = msg.get("reaction", {}) or {}
+        emoji    = reaction.get("emoji", "")
+        extra["reaction"] = {"emoji": emoji, "message_id": reaction.get("message_id", "")}
+        return (f"Reaccionó {emoji}" if emoji else "Quitó una reacción"), extra
+
+    if msg_type == "interactive":
+        inter = msg.get("interactive", {}) or {}
+        reply = inter.get("button_reply") or inter.get("list_reply") or {}
+        title = reply.get("title", "")
+        if reply.get("description"):
+            title = f"{title} — {reply['description']}"
+        return title or "[Respuesta interactiva]", extra
+
+    if msg_type == "button":
+        return (msg.get("button", {}) or {}).get("text", "") or "[Botón]", extra
+
+    if msg_type == "order":
+        items = (msg.get("order", {}) or {}).get("product_items", []) or []
+        return f"🛒 Pedido ({len(items)} productos)", extra
+
+    if msg_type == "unsupported":
+        return "Mensaje no compatible (WhatsApp no permite mostrarlo aquí)", extra
+
+    return f"[Mensaje tipo {msg_type}]", extra
+
+
+def _fetch_whatsapp_media(integration, media_id: str):
+    """
+    Download a media object from Meta. Returns (bytes, mime_type, error).
+    Meta keeps media for ~30 days; the download URL itself expires in minutes,
+    so it is resolved on every call.
+    """
+    access_token = integration.config.get("access_token", "").strip()
+    if not access_token:
+        return None, None, "Integración sin access_token."
+    headers = {"Authorization": f"Bearer {access_token}", "User-Agent": "OptimizaCRM/1.0"}
+    try:
+        req = urllib.request.Request(f"{META_GRAPH_BASE}/{media_id}", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            info = json.loads(resp.read().decode())
+        url = info.get("url")
+        if not url:
+            return None, None, "Meta no devolvió la URL del archivo."
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            content = resp.read()
+            mime    = info.get("mime_type") or resp.headers.get("Content-Type", "application/octet-stream")
+        return content, mime, None
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error", {}).get("message", str(e))
+        except Exception:
+            msg = str(e)
+        return None, None, msg
+    except Exception as exc:
+        return None, None, str(exc)
+
+
 # ─── ViewSets ─────────────────────────────────────────────────────────────────
 
 class IntegrationViewSet(viewsets.ModelViewSet):
@@ -510,6 +650,66 @@ class MessageViewSet(viewsets.ModelViewSet):
             .order_by("-received_at")[:limit]
         )
         return Response(MessageSerializer(qs, many=True).data)
+
+    @action(detail=True, methods=["get"], url_path="media")
+    def media(self, request, pk=None):
+        """
+        Serve the media attached to a WhatsApp message (image, audio, video,
+        document, sticker). First request downloads it from Meta and caches it
+        in our storage, so it keeps working after Meta expires it (~30 days).
+        Always streamed through this authenticated endpoint — never a public URL.
+        """
+        import mimetypes
+        import uuid
+        from django.core.files.base import ContentFile
+        from django.core.files.storage import default_storage
+        from django.http import HttpResponse
+        from django.utils.http import content_disposition_header
+
+        message = self.get_object()
+        meta    = dict(message.metadata or {})
+        media   = dict(meta.get("media") or {})
+        if not media.get("id") and not media.get("stored_path"):
+            return Response({"error": "Este mensaje no tiene archivo adjunto."}, status=404)
+
+        content = None
+        mime    = media.get("mime_type") or "application/octet-stream"
+
+        stored = media.get("stored_path")
+        if stored:
+            try:
+                with default_storage.open(stored, "rb") as fh:
+                    content = fh.read()
+            except Exception:
+                logger.warning("WhatsApp media cache missing for message %s", message.id)
+
+        if content is None:
+            content, fetched_mime, error = _fetch_whatsapp_media(message.integration, media["id"])
+            if error:
+                return Response(
+                    {"error": f"No se pudo obtener el archivo de WhatsApp: {error}"},
+                    status=502,
+                )
+            mime = (fetched_mime or mime).split(";")[0].strip()
+            ext  = mimetypes.guess_extension(mime) or ""
+            try:
+                path = default_storage.save(
+                    f"whatsapp-media/{message.organization_id}/{uuid.uuid4().hex}{ext}",
+                    ContentFile(content),
+                )
+                media["stored_path"] = path
+                media["mime_type"]   = mime
+                meta["media"]        = media
+                message.metadata     = meta
+                message.save(update_fields=["metadata"])
+            except Exception:
+                logger.exception("Could not cache WhatsApp media for message %s", message.id)
+
+        resp = HttpResponse(content, content_type=mime)
+        filename = media.get("filename") or f"whatsapp-{message.id}{mimetypes.guess_extension(mime) or ''}"
+        resp["Content-Disposition"] = content_disposition_header(False, filename)
+        resp["Cache-Control"]       = "private, max-age=86400"
+        return resp
 
     @action(detail=False, methods=["post"], url_path="mark-all-read")
     def mark_all_read(self, request):
@@ -1052,25 +1252,7 @@ def whatsapp_webhook(request):
                     wa_msg_id = msg.get("id", "")
                     timestamp = int(msg.get("timestamp", 0))
 
-                    # Map message type to readable body
-                    if msg_type == "text":
-                        body_text = msg.get("text", {}).get("body", "")
-                    elif msg_type == "image":
-                        body_text = "[Imagen recibida]"
-                    elif msg_type == "audio":
-                        body_text = "[Audio recibido]"
-                    elif msg_type == "video":
-                        body_text = "[Video recibido]"
-                    elif msg_type == "document":
-                        doc_name  = msg.get("document", {}).get("filename", "")
-                        body_text = f"[Documento recibido: {doc_name}]" if doc_name else "[Documento recibido]"
-                    elif msg_type == "location":
-                        loc       = msg.get("location", {})
-                        body_text = f"[Ubicación: {loc.get('latitude', '')}, {loc.get('longitude', '')}]"
-                    elif msg_type == "sticker":
-                        body_text = "[Sticker recibido]"
-                    else:
-                        body_text = f"[Mensaje tipo {msg_type}]"
+                    body_text, extra_meta = _parse_whatsapp_message(msg)
 
                     sender_name  = contacts_map.get(wa_id, wa_id)
                     from_address = f"+{wa_id}"
@@ -1097,6 +1279,7 @@ def whatsapp_webhook(request):
                                 "wa_id":       wa_id,
                                 "sender_name": sender_name,
                                 "msg_type":    msg_type,
+                                **extra_meta,
                             },
                         },
                     )

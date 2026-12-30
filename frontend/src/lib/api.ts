@@ -135,6 +135,27 @@ class ApiClient {
     return response.json();
   }
 
+  /** GET a binary resource (auth headers included) and return it as a Blob. Retries once after a token refresh. */
+  async getBlob(endpoint: string, options: RequestOptions = {}): Promise<Blob> {
+    const { token, orgId } = options;
+    const response = await fetch(`${API_URL}${endpoint}`, {
+      headers: this.getHeaders({ token, orgId }) as HeadersInit,
+    });
+    if (response.status === 401 && !options._retry) {
+      const { useAuthStore } = await import("@/store/auth");
+      const { tokens } = useAuthStore.getState();
+      if (tokens?.refresh) {
+        const newAccess = await refreshAccessToken(tokens.refresh);
+        return this.getBlob(endpoint, { ...options, token: newAccess, _retry: true });
+      }
+    }
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error || error.message || `HTTP ${response.status}`);
+    }
+    return response.blob();
+  }
+
   async download(endpoint: string, filename: string, options: RequestOptions = {}): Promise<void> {
     const response = await fetch(`${API_URL}${endpoint}`, {
       headers: this.getHeaders(options) as HeadersInit,
@@ -959,11 +980,35 @@ export interface Message {
   thread_id: string;
   received_at: string;
   created_at: string;
-  metadata?: {
-    wa_id?: string;
-    sender_name?: string;
-    msg_type?: string;
-  };
+  metadata?: WhatsAppMessageMeta;
+}
+
+export interface WhatsAppMedia {
+  id?: string;
+  mime_type?: string;
+  filename?: string;
+  caption?: string;
+  voice?: boolean;
+  animated?: boolean;
+  stored_path?: string;
+}
+
+export interface WhatsAppSharedContact {
+  name: string;
+  phones: { phone: string; wa_id?: string; type?: string }[];
+  emails: string[];
+  org?: string;
+}
+
+export interface WhatsAppMessageMeta {
+  wa_id?: string;
+  sender_name?: string;
+  msg_type?: string;
+  reply_to?: string;
+  media?: WhatsAppMedia;
+  contacts?: WhatsAppSharedContact[];
+  location?: { latitude?: number; longitude?: number; name?: string; address?: string; url?: string };
+  reaction?: { emoji: string; message_id: string };
 }
 
 export const integrationsApi = {
@@ -1044,6 +1089,9 @@ export const inboxApi = {
 
   bulkMarkRead: (token: string, orgId: string, ids: string[]) =>
     api.post<{ updated: number }>('/messages/bulk-read/', { ids }, { token, orgId }),
+
+  getMessageMedia: (token: string, orgId: string, messageId: string) =>
+    api.getBlob(`/messages/${messageId}/media/`, { token, orgId }),
 
   getWhatsAppMessages: (token: string, orgId: string) =>
     api.get<Message[]>('/messages/whatsapp/', { token, orgId }),
