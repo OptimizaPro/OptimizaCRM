@@ -284,9 +284,9 @@ export default function CampaignsPage() {
         ) : campaigns.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-slate-700 py-16 text-center">
             <Mail className="h-9 w-9 text-slate-700" />
-            <p className="text-sm font-medium text-slate-500">Sin campañas</p>
-            <p className="text-xs text-slate-500">Crea tu primera campaña para empezar a enviar emails a tus contactos.</p>
-            <Button onClick={() => setEditorCampaign("new")} variant="outline" size="sm" className="gap-1.5 mt-1">
+            <p className="text-sm font-medium text-slate-400">Sin campañas</p>
+            <p className="text-xs text-slate-400">Crea tu primera campaña para empezar a enviar emails a tus contactos.</p>
+            <Button onClick={() => setEditorCampaign("new")} variant="outline" size="sm" className="gap-1.5 mt-1 bg-orange-600 hover:bg-orange-500 text-white">
               <Plus className="h-3.5 w-3.5" /> Crear campaña
             </Button>
           </div>
